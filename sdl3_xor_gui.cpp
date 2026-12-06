@@ -21,6 +21,24 @@ namespace solid_xor_gui {
         }
     }
 
+    const char* systemRegimeName(SystemRegimeType regime) {
+        switch (regime) {
+        case SystemRegimeType::Oscillatory: return "Oscillatory";
+        case SystemRegimeType::Unstable:    return "Unstable";
+        case SystemRegimeType::Damped:
+        default:                            return "Damped";
+        }
+    }
+
+    const char* controlScheduleName(ControlScheduleType sched) {
+        switch (sched) {
+        case ControlScheduleType::SineWave:    return "Sine";
+        case ControlScheduleType::StepImpulse: return "Step";
+        case ControlScheduleType::Constant:
+        default:                               return "Const";
+        }
+    }
+
     double computeErrorValue(ErrorFunctionType fn, double predicted, double target, double huberDelta) {
         switch (fn) {
         case ErrorFunctionType::MAE: {
@@ -48,85 +66,373 @@ namespace solid_xor_gui {
         }
     }
 
-    std::vector<std::pair<std::vector<double>, std::vector<double>>> XorDataset::build4BitTable() {
-        std::vector<std::pair<std::vector<double>, std::vector<double>>> rows;
-        rows.reserve(16);
-        for (int mask = 0; mask < 16; ++mask) {
-            int b0 = (mask >> 3) & 1;
-            int b1 = (mask >> 2) & 1;
-            int b2 = (mask >> 1) & 1;
-            int b3 = mask & 1;
-            int parity = b0 ^ b1 ^ b2 ^ b3;
-            rows.push_back({
-                { static_cast<double>(b0), static_cast<double>(b1), static_cast<double>(b2), static_cast<double>(b3) },
-                { static_cast<double>(parity) }
-                });
-        }
-        return rows;
+    ControlSchedule::ControlSchedule(ControlScheduleType type, ControlScheduleParams params)
+        : type_(type) {
+        setParams(params);
     }
 
-    XorTrainerController::XorTrainerController(
+    ControlScheduleType ControlSchedule::nextType() const {
+        switch (type_) {
+        case ControlScheduleType::Constant:    return ControlScheduleType::SineWave;
+        case ControlScheduleType::SineWave:    return ControlScheduleType::StepImpulse;
+        case ControlScheduleType::StepImpulse:
+        default:                               return ControlScheduleType::Constant;
+        }
+    }
+
+    void ControlSchedule::setParams(const ControlScheduleParams& params) {
+        params_.sineAmp = std::clamp(params.sineAmp, ScheduleMenuPanel::kMinAmp, ScheduleMenuPanel::kMaxAmp);
+        params_.sineFreq = std::clamp(params.sineFreq, ScheduleMenuPanel::kMinFreq, ScheduleMenuPanel::kMaxFreq);
+        params_.impulseStartStep = std::min(params.impulseStartStep, ScheduleMenuPanel::kMaxImpulseStep);
+        params_.impulseJump = std::clamp(params.impulseJump, -2.5, 2.5);
+    }
+
+    std::vector<double> ControlSchedule::evaluate(
+        const std::vector<double>& baseControl,
+        std::size_t timeStep
+    ) const {
+        std::vector<double> u = baseControl;
+        double t = static_cast<double>(timeStep);
+
+        for (std::size_t k = 0; k < u.size(); ++k) {
+            double phase = static_cast<double>(k) * 0.85;
+            if (type_ == ControlScheduleType::SineWave) {
+                u[k] += params_.sineAmp * std::sin(params_.sineFreq * t + phase);
+            }
+            else if (type_ == ControlScheduleType::StepImpulse) {
+                if (timeStep >= params_.impulseStartStep) {
+                    double dir = (k % 2 == 0) ? 1.0 : -0.8;
+                    u[k] += params_.impulseJump * dir;
+                }
+            }
+        }
+        return u;
+    }
+
+    ControlledLinearDynamics::ControlledLinearDynamics(
+        std::vector<std::vector<double>> matrixA,
+        std::vector<std::vector<double>> matrixB,
+        std::vector<double> biasVec
+    )
+        : A_(std::move(matrixA)), B_(std::move(matrixB)), b_(std::move(biasVec)) {
+        std::size_t n = A_.size();
+        std::size_t m = B_.empty() ? 0 : B_[0].size();
+        for (auto& row : A_) {
+            row.resize(n, 0.0);
+        }
+        B_.resize(n, std::vector<double>(m, 0.0));
+        for (auto& row : B_) {
+            row.resize(m, 0.0);
+        }
+        b_.resize(n, 0.0);
+    }
+
+    ControlledLinearDynamics ControlledLinearDynamics::fromRegime(SystemRegimeType regime) {
+        double alpha = 0.88;
+        double omega1 = 0.25;
+        double omega2 = 0.16;
+
+        if (regime == SystemRegimeType::Oscillatory) {
+            alpha = 0.995;
+            omega1 = 0.42;
+            omega2 = 0.28;
+        }
+        else if (regime == SystemRegimeType::Unstable) {
+            alpha = 1.035;
+            omega1 = 0.22;
+            omega2 = 0.14;
+        }
+
+        double c1 = alpha * std::cos(omega1);
+        double s1 = alpha * std::sin(omega1);
+        double c2 = alpha * std::cos(omega2);
+        double s2 = alpha * std::sin(omega2);
+
+        std::vector<std::vector<double>> A = {
+            { c1,  -s1, 0.04, 0.0 },
+            { s1,   c1, 0.0,  0.03 },
+            { -0.02, 0.0,  c2, -s2 },
+            { 0.0, -0.02, s2,  c2 }
+        };
+
+        std::vector<std::vector<double>> B = {
+            { 0.35, 0.05 },
+            { 0.15, 0.10 },
+            { 0.05, 0.35 },
+            { 0.10, 0.20 }
+        };
+
+        return ControlledLinearDynamics{ std::move(A), std::move(B),{ 0.0, 0.0, 0.0, 0.0 } };
+    }
+
+    std::size_t ControlledLinearDynamics::stateDim() const {
+        return A_.size();
+    }
+
+    std::size_t ControlledLinearDynamics::controlDim() const {
+        return B_.empty() ? 0 : B_[0].size();
+    }
+
+    std::vector<double> ControlledLinearDynamics::packInput(
+        const std::vector<double>& state,
+        const std::vector<double>& control
+    ) {
+        std::vector<double> packed;
+        packed.reserve(state.size() + control.size());
+        packed.insert(packed.end(), state.begin(), state.end());
+        packed.insert(packed.end(), control.begin(), control.end());
+        return packed;
+    }
+
+    std::vector<double> ControlledLinearDynamics::step(
+        const std::vector<double>& state,
+        const std::vector<double>& control,
+        std::size_t /*timeStep*/
+    ) const {
+        std::size_t n = stateDim();
+        std::size_t m = controlDim();
+        std::vector<double> next(n, 0.0);
+
+        for (std::size_t i = 0; i < n; ++i) {
+            double acc = b_[i];
+            for (std::size_t j = 0; j < n; ++j) {
+                double xj = (j < state.size()) ? state[j] : 0.0;
+                acc += A_[i][j] * xj;
+            }
+            for (std::size_t k = 0; k < m; ++k) {
+                double uk = (k < control.size()) ? control[k] : 0.0;
+                acc += B_[i][k] * uk;
+            }
+            next[i] = acc;
+        }
+        return next;
+    }
+
+    std::vector<std::pair<std::vector<double>, std::vector<double>>>
+        ControlledLinearDynamics::generateDataset(
+            std::size_t numTrajectories,
+            std::size_t horizon,
+            const ControlSchedule& schedule,
+            std::mt19937& rng
+        ) const {
+        std::vector<std::pair<std::vector<double>, std::vector<double>>> pairs;
+        std::size_t n = stateDim();
+        std::size_t m = controlDim();
+        if (n == 0 || numTrajectories == 0 || horizon == 0) return pairs;
+
+        pairs.reserve(numTrajectories * horizon);
+        std::uniform_real_distribution<double> stateDist(-1.0, 1.0);
+        std::uniform_real_distribution<double> ctrlDist(-0.5, 0.5);
+
+        for (std::size_t tr = 0; tr < numTrajectories; ++tr) {
+            std::vector<double> x(n, 0.0);
+            for (std::size_t d = 0; d < n; ++d) {
+                x[d] = stateDist(rng);
+            }
+            std::vector<double> baseU(m, 0.0);
+            for (std::size_t k = 0; k < m; ++k) {
+                baseU[k] = ctrlDist(rng);
+            }
+
+            for (std::size_t t = 0; t < horizon; ++t) {
+                std::vector<double> uT = schedule.evaluate(baseU, t);
+                std::vector<double> xNext = step(x, uT, t);
+                pairs.emplace_back(packInput(x, uT), std::move(xNext));
+                x = pairs.back().second;
+            }
+        }
+        return pairs;
+    }
+
+    std::vector<TrajectorySample> DynamicsEvaluator::rolloutClosedLoop(
+        Network& net,
+        const IDynamicsModel& dynamics,
+        const std::vector<double>& initialState,
+        const std::vector<double>& baseControl,
+        const ControlSchedule& schedule,
+        std::size_t steps,
+        ErrorFunctionType errFn
+    ) const {
+        std::vector<TrajectorySample> traj;
+        traj.reserve(steps);
+        std::vector<double> trueCur = initialState;
+        std::vector<double> predCur = initialState;
+
+        for (std::size_t t = 0; t < steps; ++t) {
+            std::vector<double> uT = schedule.evaluate(baseControl, t);
+            std::vector<double> trueNext = dynamics.step(trueCur, uT, t);
+            std::vector<double> predNext = net.predict(
+                ControlledLinearDynamics::packInput(predCur, uT)
+            );
+
+            double stepErr = 0.0;
+            std::size_t dim = std::max(trueNext.size(), predNext.size());
+            for (std::size_t d = 0; d < dim; ++d) {
+                double yHat = (d < predNext.size()) ? predNext[d] : 0.0;
+                double yTrue = (d < trueNext.size()) ? trueNext[d] : 0.0;
+                stepErr += computeErrorValue(errFn, yHat, yTrue);
+            }
+            if (dim > 0) stepErr /= static_cast<double>(dim);
+
+            traj.push_back(TrajectorySample{ t, predCur, uT, trueNext, predNext, stepErr });
+            trueCur = std::move(trueNext);
+            predCur = predNext.empty() ? std::vector<double>(dynamics.stateDim(), 0.0) : std::move(predNext);
+        }
+        return traj;
+    }
+
+    ControlledDynamicsController::ControlledDynamicsController(
         std::vector<std::size_t> hiddenAndOutSizes,
         std::vector<ActivationType> activations,
         double learningRate,
         int targetEpochs,
         int stepsPerFrame,
-        ErrorFunctionType errorFunction
+        SystemRegimeType regime,
+        ErrorFunctionType errorFunction,
+        ControlScheduleType scheduleType,
+        ControlScheduleParams scheduleParams,
+        std::size_t rolloutSteps
     )
-        : layerSizes_(fitIoDimensions(hiddenAndOutSizes)),
+        : regime_(regime),
+        schedule_(scheduleType, scheduleParams),
+        dynamics_(ControlledLinearDynamics::fromRegime(regime)),
+        layerSizes_(fitIoDimensions(hiddenAndOutSizes)),
         activations_(std::move(activations)),
         errorFunction_(errorFunction),
         learningRate_(learningRate),
         targetEpochs_(targetEpochs),
         stepsPerFrame_(stepsPerFrame),
-        dataset_(XorDataset::build4BitTable()) {
+        rolloutSteps_(std::clamp(rolloutSteps, kMinRolloutSteps, kMaxRolloutSteps)) {
         activations_ = normalizeActivations(layerSizes_.size(), activations_);
-        indices_.resize(dataset_.size());
-        std::iota(indices_.begin(), indices_.end(), 0);
-        reset();
+        liveState_.resize(dynamics_.stateDim(), 0.0);
+        liveBaseControl_.resize(dynamics_.controlDim(), 0.0);
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            resetLocked();
+        }
+        worker_ = std::thread(&ControlledDynamicsController::workerLoop, this);
     }
 
-    std::vector<std::size_t> XorTrainerController::fitIoDimensions(
+    ControlledDynamicsController::~ControlledDynamicsController() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stopWorker_.store(true);
+            queuedEpochs_ = 0;
+            autoTrain_ = false;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    void ControlledDynamicsController::workerLoop() {
+        while (true) {
+            bool didWork = false;
+            {
+                std::unique_lock<std::mutex> lock(mtx_);
+                cv_.wait(lock, [this] {
+                    return stopWorker_.load() ||
+                        (currentEpoch_ < targetEpochs_ && (queuedEpochs_ > 0 || autoTrain_));
+                    });
+                if (stopWorker_.load()) return;
+
+                if (currentEpoch_ >= targetEpochs_ || dataset_.empty() || !net_) {
+                    autoTrain_ = false;
+                    queuedEpochs_ = 0;
+                    continue;
+                }
+
+                if (queuedEpochs_ > 0) {
+                    --queuedEpochs_;
+                    didWork = true;
+                }
+                else if (autoTrain_) {
+                    didWork = true;
+                }
+
+                if (didWork) {
+                    ++currentEpoch_;
+                    std::shuffle(indices_.begin(), indices_.end(), rng_);
+                    for (std::size_t idx : indices_) {
+                        net_->train(dataset_[idx].first, dataset_[idx].second);
+                    }
+
+                    bool isMilestone = (currentEpoch_ == 1) ||
+                        (currentEpoch_ % 25 == 0) ||
+                        (currentEpoch_ >= targetEpochs_);
+                    if (isMilestone) {
+                        currentLoss_ = computeDatasetErrorLocked();
+                        if (currentEpoch_ % 50 == 0 || currentEpoch_ == targetEpochs_ || currentEpoch_ == 1) {
+                            lossHistory_.push_back(currentLoss_);
+                        }
+                    }
+
+                    if (currentEpoch_ >= targetEpochs_) {
+                        autoTrain_ = false;
+                        queuedEpochs_ = 0;
+                    }
+                }
+            }
+
+            if (didWork) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
+    std::vector<std::size_t> ControlledDynamicsController::fitIoDimensions(
         const std::vector<std::size_t>& candidateSizes
     ) const {
+        std::size_t n = std::max<std::size_t>(1, dynamics_.stateDim());
+        std::size_t inDim = n + dynamics_.controlDim();
         if (candidateSizes.size() < 2) {
-            return { 4, 8, 4, 1 };
+            return { inDim, 16, n };
         }
         std::vector<std::size_t> fitted = candidateSizes;
-        fitted.front() = 4;
-        fitted.back() = 1;
+        fitted.front() = inDim;
+        fitted.back() = n;
         return fitted;
     }
 
-    std::vector<ActivationType> XorTrainerController::normalizeActivations(
+    std::vector<ActivationType> ControlledDynamicsController::normalizeActivations(
         std::size_t numLayers,
         const std::vector<ActivationType>& candidate
     ) const {
         if (numLayers < 2) return {};
         std::size_t needed = numLayers - 1;
-        std::vector<ActivationType> result(needed, ActivationType::Tanh);
-        result.back() = ActivationType::Sigmoid;
+        std::vector<ActivationType> result(needed, ActivationType::Linear);
         for (std::size_t i = 0; i < std::min(needed, candidate.size()); ++i) {
             result[i] = candidate[i];
         }
         return result;
     }
 
-    void XorTrainerController::applyTopology(
+    void ControlledDynamicsController::applyTopology(
         const std::vector<std::size_t>& newLayerSizes,
         const std::vector<ActivationType>& newActivations,
-        double newLearningRate
+        double newLearningRate,
+        SystemRegimeType newRegime
     ) {
-        layerSizes_ = fitIoDimensions(newLayerSizes);
-        activations_ = normalizeActivations(layerSizes_.size(), newActivations);
-        learningRate_ = std::clamp(newLearningRate, TopologyMenuPanel::kMinLr, TopologyMenuPanel::kMaxLr);
-        reset();
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (newRegime != regime_) {
+                regime_ = newRegime;
+                dynamics_ = ControlledLinearDynamics::fromRegime(regime_);
+            }
+            layerSizes_ = fitIoDimensions(newLayerSizes);
+            activations_ = normalizeActivations(layerSizes_.size(), newActivations);
+            learningRate_ = std::clamp(newLearningRate, TopologyMenuPanel::kMinLr, TopologyMenuPanel::kMaxLr);
+            resetLocked();
+        }
+        cv_.notify_one();
     }
 
-    void XorTrainerController::setErrorFunction(ErrorFunctionType fn) {
+    void ControlledDynamicsController::setErrorFunction(ErrorFunctionType fn) {
+        std::lock_guard<std::mutex> lock(mtx_);
         if (errorFunction_ == fn) return;
         errorFunction_ = fn;
-        currentLoss_ = computeDatasetError();
+        currentLoss_ = computeDatasetErrorLocked();
         if (!lossHistory_.empty()) {
             lossHistory_.back() = currentLoss_;
         }
@@ -135,105 +441,198 @@ namespace solid_xor_gui {
         }
     }
 
-    void XorTrainerController::reset() {
+    void ControlledDynamicsController::cycleControlSchedule() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        schedule_.setType(schedule_.nextType());
+        rebuildDatasetLocked();
+        currentLoss_ = computeDatasetErrorLocked();
+        if (!lossHistory_.empty()) {
+            lossHistory_.back() = currentLoss_;
+        }
+    }
+
+    void ControlledDynamicsController::setRolloutSteps(std::size_t steps) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        rolloutSteps_ = std::clamp(steps, kMinRolloutSteps, kMaxRolloutSteps);
+    }
+
+    std::size_t ControlledDynamicsController::rolloutSteps() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return rolloutSteps_;
+    }
+
+    void ControlledDynamicsController::applySchedule(
+        ControlScheduleType type,
+        const ControlScheduleParams& params
+    ) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        schedule_.setType(type);
+        schedule_.setParams(params);
+        rebuildDatasetLocked();
+        currentLoss_ = computeDatasetErrorLocked();
+        if (!lossHistory_.empty()) {
+            lossHistory_.back() = currentLoss_;
+        }
+    }
+
+    void ControlledDynamicsController::rebuildDatasetLocked() {
         rng_.seed(123);
+        dataset_ = dynamics_.generateDataset(/*numTrajectories=*/14, /*horizon=*/12, schedule_, rng_);
+        indices_.resize(dataset_.size());
+        std::iota(indices_.begin(), indices_.end(), 0);
+    }
+
+    void ControlledDynamicsController::resetLocked() {
+        rebuildDatasetLocked();
         net_ = std::make_unique<Network>(layerSizes_, learningRate_, activations_);
         currentEpoch_ = 0;
+        queuedEpochs_ = 0;
         autoTrain_ = false;
         lossHistory_.clear();
 
-        currentLoss_ = computeDatasetError();
+        currentLoss_ = computeDatasetErrorLocked();
         lossHistory_.push_back(currentLoss_);
     }
 
-    void XorTrainerController::stepEpochs(int count) {
-        if (dataset_.empty()) return;
-        for (int s = 0; s < count && currentEpoch_ < targetEpochs_; ++s) {
-            ++currentEpoch_;
-            std::shuffle(indices_.begin(), indices_.end(), rng_);
-            for (std::size_t idx : indices_) {
-                net_->train(dataset_[idx].first, dataset_[idx].second);
+    void ControlledDynamicsController::reset() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            resetLocked();
+        }
+        cv_.notify_one();
+    }
+
+    void ControlledDynamicsController::stepEpochs(int count) {
+        if (count <= 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (currentEpoch_ >= targetEpochs_) return;
+            queuedEpochs_ += count;
+        }
+        cv_.notify_one();
+    }
+
+    void ControlledDynamicsController::toggleAutoTrain() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (currentEpoch_ < targetEpochs_) {
+                autoTrain_ = !autoTrain_;
             }
-            currentLoss_ = computeDatasetError();
-            if (currentEpoch_ % 50 == 0 || currentEpoch_ == targetEpochs_ || currentEpoch_ == 1) {
-                lossHistory_.push_back(currentLoss_);
+        }
+        cv_.notify_one();
+    }
+
+    void ControlledDynamicsController::setAutoTrain(bool enabled) {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            autoTrain_ = enabled && (currentEpoch_ < targetEpochs_);
+        }
+        cv_.notify_one();
+    }
+
+    void ControlledDynamicsController::setLiveStateCoord(std::size_t index, double value) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (index < liveState_.size()) {
+            liveState_[index] = std::clamp(value, -3.0, 3.0);
+        }
+    }
+
+    void ControlledDynamicsController::setLiveState(const std::vector<double>& state) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (state.size() == liveState_.size()) {
+            liveState_ = state;
+        }
+    }
+
+    void ControlledDynamicsController::setLiveControlCoord(std::size_t index, double value) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (index < liveBaseControl_.size()) {
+            liveBaseControl_[index] = std::clamp(value, -2.0, 2.0);
+        }
+    }
+
+    void ControlledDynamicsController::tick() {
+        // Worker thread drives epoch batches asynchronously.
+    }
+
+    SimulationSnapshot ControlledDynamicsController::snapshot() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        std::vector<double> u0 = schedule_.evaluate(liveBaseControl_, 0);
+
+        NetworkGraphSnapshot netSnap;
+        if (net_) {
+            const auto& layers = net_->layers();
+            netSnap.layers.reserve(layers.size());
+            for (const auto& layer : layers) {
+                LayerSnapshot ls;
+                const auto& neurons = layer.neurons();
+                ls.neurons.reserve(neurons.size());
+                for (const auto& nrn : neurons) {
+                    ls.neurons.push_back(NeuronSnapshot{
+                        nrn.output(),
+                        nrn.weightedSum(),
+                        nrn.bias(),
+                        nrn.weights()
+                        });
+                }
+                netSnap.layers.push_back(std::move(ls));
             }
         }
-        if (currentEpoch_ >= targetEpochs_) {
-            autoTrain_ = false;
-        }
-    }
 
-    void XorTrainerController::toggleAutoTrain() {
-        if (currentEpoch_ < targetEpochs_) {
-            autoTrain_ = !autoTrain_;
-        }
-    }
-
-    void XorTrainerController::setAutoTrain(bool enabled) {
-        autoTrain_ = enabled && (currentEpoch_ < targetEpochs_);
-    }
-
-    void XorTrainerController::toggleLiveBit(std::size_t index) {
-        if (index < liveInputs_.size()) {
-            liveInputs_[index] = (liveInputs_[index] > 0.5) ? 0.0 : 1.0;
-        }
-    }
-
-    void XorTrainerController::setLiveInputs(const std::vector<double>& inputs) {
-        if (inputs.size() == liveInputs_.size()) {
-            liveInputs_ = inputs;
-        }
-    }
-
-    void XorTrainerController::tick() {
-        if (autoTrain_ && currentEpoch_ < targetEpochs_) {
-            stepEpochs(stepsPerFrame_);
-        }
-    }
-
-    SimulationSnapshot XorTrainerController::snapshot() const {
         return SimulationSnapshot{
             layerSizes_,
             activations_,
             errorFunction_,
+            regime_,
+            schedule_.type(),
+            schedule_.params(),
             learningRate_,
             currentEpoch_,
             targetEpochs_,
             stepsPerFrame_,
+            rolloutSteps_,
             currentLoss_,
             autoTrain_,
-            liveInputs_,
+            liveState_,
+            liveBaseControl_,
+            std::move(u0),
             lossHistory_,
-            net_.get()
+            std::move(netSnap),
+            &dynamics_
         };
     }
 
-    double XorTrainerController::predict(const std::vector<double>& inputs) const {
-        auto out = net_->predict(inputs);
-        return out.empty() ? 0.0 : out[0];
+    std::vector<double> ControlledDynamicsController::predictNextState(
+        const std::vector<double>& state,
+        const std::vector<double>& control
+    ) const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!net_) return {};
+        return net_->predict(ControlledLinearDynamics::packInput(state, control));
     }
 
-    std::vector<TruthTableRow> XorTrainerController::evaluateTruthTable() const {
-        std::vector<TruthTableRow> rows;
-        rows.reserve(dataset_.size());
-        for (std::size_t i = 0; i < dataset_.size(); ++i) {
-            const auto& [inVec, targetVec] = dataset_[i];
-            double target = targetVec.empty() ? 0.0 : targetVec[0];
-            double pred = predict(inVec);
-            double err = computeErrorValue(errorFunction_, pred, target);
-            rows.push_back(TruthTableRow{ i, inVec, target, pred, err });
-        }
-        return rows;
+    std::vector<TrajectorySample> ControlledDynamicsController::rolloutFromLiveState(std::size_t steps) const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!net_) return {};
+        return evaluator_.rolloutClosedLoop(
+            *net_, dynamics_, liveState_, liveBaseControl_, schedule_, steps, errorFunction_
+        );
     }
 
-    double XorTrainerController::computeDatasetError() const {
-        if (dataset_.empty()) return 0.0;
+    double ControlledDynamicsController::computeDatasetErrorLocked() const {
+        if (dataset_.empty() || !net_) return 0.0;
         double total = 0.0;
-        for (const auto& [inVec, targetVec] : dataset_) {
-            double target = targetVec.empty() ? 0.0 : targetVec[0];
-            double pred = predict(inVec);
-            total += computeErrorValue(errorFunction_, pred, target);
+        for (const auto& [xPacked, targetNext] : dataset_) {
+            std::vector<double> pred = net_->predict(xPacked);
+            std::size_t dim = std::max(targetNext.size(), pred.size());
+            double sampleErr = 0.0;
+            for (std::size_t d = 0; d < dim; ++d) {
+                double yHat = (d < pred.size()) ? pred[d] : 0.0;
+                double yTrue = (d < targetNext.size()) ? targetNext[d] : 0.0;
+                sampleErr += computeErrorValue(errorFunction_, yHat, yTrue);
+            }
+            if (dim > 0) sampleErr /= static_cast<double>(dim);
+            total += sampleErr;
         }
         return total / static_cast<double>(dataset_.size());
     }
@@ -305,18 +704,22 @@ namespace solid_xor_gui {
     ) {
         gfx::drawPanelBox(r, panel);
         SimulationSnapshot snap = state.snapshot();
-        if (!snap.network || snap.layerSizes.empty()) return;
+        if (snap.graphSnapshot.layers.empty() || snap.layerSizes.empty()) return;
+
+        std::vector<double> inputSlice = ControlledLinearDynamics::packInput(
+            snap.liveState, snap.liveScheduledControl
+        );
 
         struct NodeVisual {
-            float x = 0.0f, y = 0.0f, rad = 10.0f;
+            float x = 0.0f, y = 0.0f, rad = 8.0f;
             double output = 0.0, z = 0.0, bias = 0.0;
             std::string label, act;
             std::vector<double> weights;
         };
 
         std::vector<std::vector<NodeVisual>> grid(snap.layerSizes.size());
-        constexpr float padX = 72.0f;
-        constexpr float padY = 42.0f;
+        constexpr float padX = 64.0f;
+        constexpr float padY = 36.0f;
         float colGap = (snap.layerSizes.size() > 1)
             ? ((panel.w - padX * 2.0f) / static_cast<float>(snap.layerSizes.size() - 1))
             : 0.0f;
@@ -330,7 +733,7 @@ namespace solid_xor_gui {
                 float y = (count == 1)
                     ? (panel.y + panel.h * 0.5f)
                     : (panel.y + padY + static_cast<float>(n) * rowGap);
-                float rad = (count > 12) ? 6.0f : ((count > 8) ? 8.5f : 12.0f);
+                float rad = (count > 12) ? 6.0f : ((count > 8) ? 7.5f : 11.0f);
 
                 NodeVisual nv{};
                 nv.x = x;
@@ -338,21 +741,24 @@ namespace solid_xor_gui {
                 nv.rad = rad;
 
                 if (l == 0) {
-                    nv.output = (n < snap.liveInputs.size()) ? snap.liveInputs[n] : 0.0;
+                    nv.output = (n < inputSlice.size()) ? inputSlice[n] : 0.0;
                     nv.z = nv.output;
                     nv.bias = 0.0;
-                    nv.label = "b" + std::to_string(n);
-                    nv.act = "Input";
+                    nv.label = (n < snap.liveState.size())
+                        ? ("x" + std::to_string(n))
+                        : ("u" + std::to_string(n - snap.liveState.size()));
+                    nv.act = (n < snap.liveState.size()) ? "State" : "Ctrl";
                 }
-                else {
-                    const auto& nrn = snap.network->layers()[l - 1].neurons()[n];
-                    nv.output = nrn.output();
-                    nv.z = nrn.weightedSum();
-                    nv.bias = nrn.bias();
-                    nv.weights = nrn.weights();
+                else if ((l - 1) < snap.graphSnapshot.layers.size() &&
+                    n < snap.graphSnapshot.layers[l - 1].neurons.size()) {
+                    const auto& nrnSnap = snap.graphSnapshot.layers[l - 1].neurons[n];
+                    nv.output = nrnSnap.output;
+                    nv.z = nrnSnap.weightedSum;
+                    nv.bias = nrnSnap.bias;
+                    nv.weights = nrnSnap.weights;
                     nv.act = gfx::activationName(snap.activations[l - 1]);
                     nv.label = (l == snap.layerSizes.size() - 1)
-                        ? "XOR_Out"
+                        ? ("x_next_" + std::to_string(n))
                         : ("h" + std::to_string(l) + "_" + std::to_string(n));
                 }
                 grid[l].push_back(std::move(nv));
@@ -360,10 +766,10 @@ namespace solid_xor_gui {
 
             char hdr[64];
             std::snprintf(hdr, sizeof(hdr), "%s (%zu)",
-                (l == 0) ? "Input" : ((l == snap.layerSizes.size() - 1) ? "Output" : "Hidden"),
+                (l == 0) ? "[x_t,u_t]" : ((l == snap.layerSizes.size() - 1) ? "Next x_{t+1}" : "Hidden"),
                 count);
             SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
-            SDL_RenderDebugText(r, x - 30.0f, panel.y + 12.0f, hdr);
+            SDL_RenderDebugText(r, x - 34.0f, panel.y + 10.0f, hdr);
         }
 
         for (std::size_t l = 1; l < grid.size(); ++l) {
@@ -372,7 +778,7 @@ namespace solid_xor_gui {
                 for (std::size_t prev = 0; prev < grid[l - 1].size(); ++prev) {
                     const auto& src = grid[l - 1][prev];
                     double wt = (prev < dst.weights.size()) ? dst.weights[prev] : 0.0;
-                    double mag = std::min(1.0, std::fabs(wt) / 2.5);
+                    double mag = std::min(1.0, std::fabs(wt) / 1.5);
                     if (mag < 0.04) continue;
                     Uint8 alpha = static_cast<Uint8>(35 + mag * 195);
                     SDL_SetRenderDrawColor(r, wt >= 0.0 ? 34 : 251, wt >= 0.0 ? 211 : 113, wt >= 0.0 ? 238 : 133, alpha);
@@ -384,7 +790,7 @@ namespace solid_xor_gui {
         const NodeVisual* hovered = nullptr;
         for (const auto& col : grid) {
             for (const auto& nv : col) {
-                float actMag = static_cast<float>(std::clamp(std::fabs(nv.output), 0.0, 1.0));
+                float actMag = static_cast<float>(std::min(1.0, std::fabs(nv.output) / 2.0));
                 Uint8 fillA = static_cast<Uint8>(75 + actMag * 180);
                 gfx::drawFilledCircle(r, nv.x, nv.y, nv.rad, 56, 189, 248, fillA);
                 gfx::drawCircleRing(r, nv.x, nv.y, nv.rad, 230, 236, 248, 255);
@@ -428,15 +834,17 @@ namespace solid_xor_gui {
         gfx::drawPanelBox(r, panel);
         SimulationSnapshot snap = state.snapshot();
 
-        char title[96];
-        std::snprintf(title, sizeof(title), "4-Bit XOR %s Training Loss",
-            errorFunctionName(snap.errorFunction));
+        char title[128];
+        std::snprintf(title, sizeof(title), "Controlled %s Loss (%s | %s u_t)",
+            errorFunctionName(snap.errorFunction),
+            systemRegimeName(snap.regime),
+            controlScheduleName(snap.scheduleType));
         SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
         SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, title);
 
         if (snap.lossHistory.size() < 2) return;
 
-        constexpr float padL = 46.0f, padR = 16.0f, padT = 26.0f, padB = 20.0f;
+        constexpr float padL = 42.0f, padR = 14.0f, padT = 24.0f, padB = 18.0f;
         float pw = std::max(10.0f, panel.w - padL - padR);
         float ph = std::max(10.0f, panel.h - padT - padB);
 
@@ -461,53 +869,290 @@ namespace solid_xor_gui {
         }
     }
 
-    const std::vector<std::pair<SDL_FRect, std::vector<double>>>& TruthTablePanel::clickableRows() const {
-        return rowHitboxes_;
+    void TrajectoryPlotPanel::render(
+        SDL_Renderer* r,
+        const SDL_FRect& panel,
+        const IStateProvider& state,
+        const PointerState& pointer
+    ) {
+        gfx::drawPanelBox(r, panel);
+        auto rollout = state.rolloutFromLiveState(state.rolloutSteps());
+        if (rollout.size() < 2) return;
+
+        SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
+        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, "Signals:");
+
+        struct ChannelStyle {
+            const char* label;
+            Uint8 cr, cg, cb;
+        };
+        constexpr ChannelStyle kUStyles[2] = {
+            { "u0", 56,  189, 248 },
+            { "u1", 250, 204, 21 }
+        };
+        constexpr ChannelStyle kXStyles[4] = {
+            { "x0", 52,  211, 153 },
+            { "x1", 251, 113, 133 },
+            { "x2", 167, 139, 250 },
+            { "x3", 251, 146, 60 }
+        };
+
+        float legX = panel.x + 80.0f;
+        auto drawLegendGroup = [&](const ChannelStyle* items, std::size_t count) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (legX + 46.0f > panel.x + panel.w - 8.0f) break;
+                SDL_FRect sw{ legX, panel.y + 10.0f, 9.0f, 6.0f };
+                SDL_SetRenderDrawColor(r, items[i].cr, items[i].cg, items[i].cb, 255);
+                SDL_RenderFillRect(r, &sw);
+                SDL_SetRenderDrawColor(r, 210, 220, 240, 255);
+                SDL_RenderDebugText(r, legX + 12.0f, panel.y + 8.0f, items[i].label);
+                legX += 46.0f;
+            }
+            };
+        drawLegendGroup(kUStyles, 2);
+        legX += 8.0f;
+        drawLegendGroup(kXStyles, 4);
+
+        constexpr float padL = 52.0f;
+        constexpr float padR = 14.0f;
+        constexpr float midGap = 18.0f;
+        constexpr float topPad = 26.0f;
+        constexpr float botPad = 20.0f;
+
+        float pw = std::max(10.0f, panel.w - padL - padR);
+        float totalPlotH = std::max(44.0f, panel.h - topPad - botPad - midGap);
+        float uPlotH = totalPlotH * 0.36f;
+        float xPlotH = totalPlotH - uPlotH;
+
+        SDL_FRect uBox{ panel.x + padL, panel.y + topPad, pw, uPlotH };
+        SDL_FRect xBox{ panel.x + padL, uBox.y + uBox.h + midGap, pw, xPlotH };
+
+        double maxAbsU = 1.0;
+        for (const auto& item : rollout) {
+            for (std::size_t k = 0; k < 2 && k < item.control.size(); ++k) {
+                if (std::isfinite(item.control[k])) {
+                    maxAbsU = std::max(maxAbsU, std::fabs(item.control[k]));
+                }
+            }
+        }
+
+        double maxAbsX = 1.0;
+        for (const auto& item : rollout) {
+            for (std::size_t d = 0; d < 4 && d < item.state.size(); ++d) {
+                if (std::isfinite(item.state[d])) {
+                    maxAbsX = std::max(maxAbsX, std::min(15.0, std::fabs(item.state[d])));
+                }
+            }
+        }
+
+        SDL_SetRenderDrawColor(r, 32, 44, 76, 255);
+        SDL_RenderRect(r, &uBox);
+        SDL_RenderRect(r, &xBox);
+
+        SDL_SetRenderDrawColor(r, 56, 74, 120, 255);
+        SDL_RenderLine(r, uBox.x, uBox.y + uBox.h * 0.5f, uBox.x + uBox.w, uBox.y + uBox.h * 0.5f);
+        SDL_RenderLine(r, xBox.x, xBox.y + xBox.h * 0.5f, xBox.x + xBox.w, xBox.y + xBox.h * 0.5f);
+
+        char uTopBuf[16], uBotBuf[16], xTopBuf[16], xBotBuf[16];
+        std::snprintf(uTopBuf, sizeof(uTopBuf), "+%.1f", maxAbsU);
+        std::snprintf(uBotBuf, sizeof(uBotBuf), "-%.1f", maxAbsU);
+        std::snprintf(xTopBuf, sizeof(xTopBuf), "+%.1f", maxAbsX);
+        std::snprintf(xBotBuf, sizeof(xBotBuf), "-%.1f", maxAbsX);
+
+        SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
+        SDL_RenderDebugText(r, panel.x + 8.0f, uBox.y + 1.0f, uTopBuf);
+        SDL_RenderDebugText(r, panel.x + 14.0f, uBox.y + uBox.h * 0.5f - 4.0f, "0");
+        SDL_RenderDebugText(r, panel.x + 8.0f, uBox.y + uBox.h - 9.0f, uBotBuf);
+
+        SDL_RenderDebugText(r, panel.x + 8.0f, xBox.y + 1.0f, xTopBuf);
+        SDL_RenderDebugText(r, panel.x + 14.0f, xBox.y + xBox.h * 0.5f - 4.0f, "0");
+        SDL_RenderDebugText(r, panel.x + 8.0f, xBox.y + xBox.h - 9.0f, xBotBuf);
+
+        const std::size_t nSteps = rollout.size();
+        const std::size_t midIdx = nSteps / 2;
+        const std::size_t lastIdx = nSteps - 1;
+
+        auto drawTimeTick = [&](std::size_t idx, float alignOffset) {
+            float tx = xBox.x + (static_cast<float>(idx) / static_cast<float>(lastIdx)) * xBox.w;
+            SDL_SetRenderDrawColor(r, 90, 112, 160, 255);
+            SDL_RenderLine(r, tx, xBox.y + xBox.h, tx, xBox.y + xBox.h + 4.0f);
+
+            char tBuf[20];
+            std::snprintf(tBuf, sizeof(tBuf), "t=%zu", idx);
+            SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
+            SDL_RenderDebugText(r, tx + alignOffset, xBox.y + xBox.h + 6.0f, tBuf);
+            };
+
+        drawTimeTick(0, 0.0f);
+        drawTimeTick(midIdx, -10.0f);
+        drawTimeTick(lastIdx, -24.0f);
+
+        auto stepX = [&](std::size_t idx) -> float {
+            return uBox.x + (static_cast<float>(idx) / static_cast<float>(lastIdx)) * uBox.w;
+            };
+
+        auto mapY = [](double val, double maxAbs, const SDL_FRect& box) -> float {
+            double clamped = std::clamp(val, -maxAbs, maxAbs);
+            double norm = clamped / maxAbs;
+            return box.y + box.h * 0.5f - static_cast<float>(norm) * (box.h * 0.44f);
+            };
+
+        for (std::size_t i = 1; i < nSteps; ++i) {
+            float x0 = stepX(i - 1);
+            float x1 = stepX(i);
+
+            for (std::size_t k = 0; k < 2; ++k) {
+                double uPrev = (k < rollout[i - 1].control.size()) ? rollout[i - 1].control[k] : 0.0;
+                double uCurr = (k < rollout[i].control.size()) ? rollout[i].control[k] : 0.0;
+                if (std::isfinite(uPrev) && std::isfinite(uCurr)) {
+                    SDL_SetRenderDrawColor(r, kUStyles[k].cr, kUStyles[k].cg, kUStyles[k].cb, 255);
+                    SDL_RenderLine(r, x0, mapY(uPrev, maxAbsU, uBox), x1, mapY(uCurr, maxAbsU, uBox));
+                }
+            }
+
+            for (std::size_t d = 0; d < 4; ++d) {
+                double xPrev = (d < rollout[i - 1].state.size()) ? rollout[i - 1].state[d] : 0.0;
+                double xCurr = (d < rollout[i].state.size()) ? rollout[i].state[d] : 0.0;
+                if (std::isfinite(xPrev) && std::isfinite(xCurr)) {
+                    SDL_SetRenderDrawColor(r, kXStyles[d].cr, kXStyles[d].cg, kXStyles[d].cb, 255);
+                    SDL_RenderLine(r, x0, mapY(xPrev, maxAbsX, xBox), x1, mapY(xCurr, maxAbsX, xBox));
+                }
+            }
+        }
+
+        bool withinX = (pointer.x >= uBox.x - 4.0f) && (pointer.x <= uBox.x + uBox.w + 4.0f);
+        bool withinY = (pointer.y >= uBox.y - 4.0f) && (pointer.y <= xBox.y + xBox.h + 4.0f);
+        if (withinX && withinY && uBox.w > 0.0f) {
+            float rel = std::clamp((pointer.x - uBox.x) / uBox.w, 0.0f, 1.0f);
+            std::size_t hoverIdx = static_cast<std::size_t>(std::llround(rel * static_cast<float>(lastIdx)));
+            hoverIdx = std::min(hoverIdx, lastIdx);
+
+            const auto& sample = rollout[hoverIdx];
+            float cx = stepX(hoverIdx);
+
+            SDL_SetRenderDrawColor(r, 186, 230, 253, 130);
+            SDL_RenderLine(r, cx, uBox.y, cx, uBox.y + uBox.h);
+            SDL_RenderLine(r, cx, xBox.y, cx, xBox.y + xBox.h);
+
+            auto getVal = [](const std::vector<double>& vec, std::size_t idx) -> double {
+                return (idx < vec.size() && std::isfinite(vec[idx])) ? vec[idx] : 0.0;
+                };
+
+            double u0 = getVal(sample.control, 0);
+            double u1 = getVal(sample.control, 1);
+            double x0 = getVal(sample.state, 0);
+            double x1 = getVal(sample.state, 1);
+            double x2 = getVal(sample.state, 2);
+            double x3 = getVal(sample.state, 3);
+
+            for (std::size_t k = 0; k < 2; ++k) {
+                gfx::drawFilledCircle(r, cx, mapY(getVal(sample.control, k), maxAbsU, uBox),
+                    3.5f, kUStyles[k].cr, kUStyles[k].cg, kUStyles[k].cb, 255);
+            }
+            for (std::size_t d = 0; d < 4; ++d) {
+                gfx::drawFilledCircle(r, cx, mapY(getVal(sample.state, d), maxAbsX, xBox),
+                    3.5f, kXStyles[d].cr, kXStyles[d].cg, kXStyles[d].cb, 255);
+            }
+
+            constexpr float tipW = 244.0f;
+            constexpr float tipH = 74.0f;
+            float tipX = std::clamp(pointer.x + 12.0f, panel.x + 6.0f, panel.x + panel.w - tipW - 6.0f);
+            float tipY = std::clamp(pointer.y - tipH - 8.0f, panel.y + 24.0f, panel.y + panel.h - tipH - 6.0f);
+            SDL_FRect tip{ tipX, tipY, tipW, tipH };
+
+            SDL_SetRenderDrawColor(r, 9, 14, 28, 245);
+            SDL_RenderFillRect(r, &tip);
+            SDL_SetRenderDrawColor(r, 56, 189, 248, 255);
+            SDL_RenderRect(r, &tip);
+
+            char l1[80], l2[80], l3[80], l4[80];
+            std::snprintf(l1, sizeof(l1), "t=%zu | err=%.4f", sample.step, sample.error);
+            std::snprintf(l2, sizeof(l2), "u0:%+.2f  u1:%+.2f", u0, u1);
+            std::snprintf(l3, sizeof(l3), "x0:%+.2f  x1:%+.2f", x0, x1);
+            std::snprintf(l4, sizeof(l4), "x2:%+.2f  x3:%+.2f", x2, x3);
+
+            SDL_SetRenderDrawColor(r, 230, 236, 248, 255);
+            SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 6.0f, l1);
+            SDL_SetRenderDrawColor(r, 125, 211, 252, 255);
+            SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 22.0f, l2);
+            SDL_SetRenderDrawColor(r, 110, 231, 183, 255);
+            SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 38.0f, l3);
+            SDL_SetRenderDrawColor(r, 216, 180, 254, 255);
+            SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 54.0f, l4);
+        }
     }
 
-    void TruthTablePanel::render(
+    const std::vector<std::pair<SDL_FRect, std::vector<double>>>& TrajectoryPanel::clickableSamples() const {
+        return sampleHitboxes_;
+    }
+
+    void TrajectoryPanel::render(
         SDL_Renderer* r,
         const SDL_FRect& panel,
         const IStateProvider& state,
         const PointerState&
     ) {
         gfx::drawPanelBox(r, panel);
-        rowHitboxes_.clear();
+        sampleHitboxes_.clear();
 
-        auto rows = state.evaluateTruthTable();
-        if (rows.empty()) return;
+        auto rollout = state.rolloutFromLiveState(state.rolloutSteps());
+        if (rollout.empty()) return;
 
         SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
-        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, "4-Bit XOR Truth Table (Click row to load)");
+        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, "Rollout (Click row to load x_t)");
+        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 21.0f, "t   u0,u1         x0,x1,x2,x3             err");
 
-        float rowH = (panel.h - 32.0f) / static_cast<float>(rows.size());
-        for (const auto& item : rows) {
+        constexpr float topOffset = 35.0f;
+        float availH = std::max(24.0f, panel.h - topOffset - 8.0f);
+        float rowH = availH / static_cast<float>(rollout.size());
+        bool twoLineRow = (rowH >= 24.0f);
+
+        auto at = [](const std::vector<double>& v, std::size_t idx) -> double {
+            return (idx < v.size() && std::isfinite(v[idx])) ? v[idx] : 0.0;
+            };
+
+        for (const auto& item : rollout) {
             SDL_FRect rr{
                 panel.x + 8.0f,
-                panel.y + 26.0f + static_cast<float>(item.index) * rowH,
+                panel.y + topOffset + static_cast<float>(item.step) * rowH,
                 panel.w - 16.0f,
-                rowH - 2.0f
+                std::max(8.0f, rowH - 2.0f)
             };
-            rowHitboxes_.emplace_back(rr, item.inputs);
+            sampleHitboxes_.emplace_back(rr, item.state);
 
-            if (item.index % 2 == 1) {
+            if (item.step % 2 == 1) {
                 SDL_SetRenderDrawColor(r, 20, 30, 56, 255);
                 SDL_RenderFillRect(r, &rr);
             }
 
-            int b0 = item.inputs.size() > 0 && item.inputs[0] > 0.5 ? 1 : 0;
-            int b1 = item.inputs.size() > 1 && item.inputs[1] > 0.5 ? 1 : 0;
-            int b2 = item.inputs.size() > 2 && item.inputs[2] > 0.5 ? 1 : 0;
-            int b3 = item.inputs.size() > 3 && item.inputs[3] > 0.5 ? 1 : 0;
-            bool ok = std::fabs(item.predicted - item.target) < 0.15;
-
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "%d %d %d %d | T:%d | Pred:%.3f | Err:%.3f %s",
-                b0, b1, b2, b3, static_cast<int>(item.target),
-                item.predicted, item.error, ok ? "OK" : "DIFF");
+            double u0 = at(item.control, 0);
+            double u1 = at(item.control, 1);
+            double x0 = at(item.state, 0);
+            double x1 = at(item.state, 1);
+            double x2 = at(item.state, 2);
+            double x3 = at(item.state, 3);
+            bool ok = std::isfinite(item.error) && (item.error < 0.05);
 
             SDL_SetRenderDrawColor(r, ok ? 52 : 251, ok ? 211 : 113, ok ? 153 : 133, 255);
-            SDL_RenderDebugText(r, rr.x + 8.0f, rr.y + (rr.h - 8.0f) * 0.5f, buf);
+
+            if (twoLineRow) {
+                char lineA[128];
+                char lineB[128];
+                std::snprintf(lineA, sizeof(lineA), "%02zu  u:%+.2f,%+.2f          err:%.3f %s",
+                    item.step, u0, u1, item.error, ok ? "OK" : "DIFF");
+                std::snprintf(lineB, sizeof(lineB), "    x:[%+.2f,%+.2f,%+.2f,%+.2f]",
+                    x0, x1, x2, x3);
+
+                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + 3.0f, lineA);
+                SDL_SetRenderDrawColor(r, 180, 198, 228, 255);
+                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + 14.0f, lineB);
+            }
+            else {
+                char compact[160];
+                std::snprintf(compact, sizeof(compact), "%02zu %+.1f,%+.1f %+.1f,%+.1f,%+.1f,%+.1f %.2f",
+                    item.step, u0, u1, x0, x1, x2, x3, item.error);
+                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + (rr.h - 8.0f) * 0.5f, compact);
+            }
         }
     }
 
@@ -582,6 +1227,138 @@ namespace solid_xor_gui {
         return false;
     }
 
+    ControlScheduleType ScheduleMenuPanel::cycleType(ControlScheduleType t) {
+        switch (t) {
+        case ControlScheduleType::Constant:    return ControlScheduleType::SineWave;
+        case ControlScheduleType::SineWave:    return ControlScheduleType::StepImpulse;
+        case ControlScheduleType::StepImpulse:
+        default:                               return ControlScheduleType::Constant;
+        }
+    }
+
+    bool ScheduleMenuPanel::isOpen() const { return open_; }
+    void ScheduleMenuPanel::setOpen(bool open) { open_ = open; }
+    void ScheduleMenuPanel::toggleOpen() { open_ = !open_; }
+
+    void ScheduleMenuPanel::syncFromSnapshot(const SimulationSnapshot& snap) {
+        draftType_ = snap.scheduleType;
+        draftParams_ = snap.scheduleParams;
+    }
+
+    SDL_FRect ScheduleMenuPanel::typeRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 118.0f, menu.y + 38.0f, 102.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::ampMinusRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 84.0f, menu.y + 68.0f, 30.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::ampPlusRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 46.0f, menu.y + 68.0f, 30.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::freqMinusRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 84.0f, menu.y + 98.0f, 30.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::freqPlusRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 46.0f, menu.y + 98.0f, 30.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::stepMinusRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 84.0f, menu.y + 128.0f, 30.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::stepPlusRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 46.0f, menu.y + 128.0f, 30.0f, 22.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::applyRect(const SDL_FRect& menu) const {
+        return { menu.x + 16.0f, menu.y + menu.h - 42.0f, 120.0f, 30.0f };
+    }
+    SDL_FRect ScheduleMenuPanel::closeRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 104.0f, menu.y + menu.h - 42.0f, 88.0f, 30.0f };
+    }
+
+    void ScheduleMenuPanel::render(SDL_Renderer* r, const SDL_FRect& menu) const {
+        if (!open_) return;
+
+        SDL_SetRenderDrawColor(r, 11, 17, 34, 250);
+        SDL_RenderFillRect(r, &menu);
+        SDL_SetRenderDrawColor(r, 56, 189, 248, 255);
+        SDL_RenderRect(r, &menu);
+
+        SDL_SetRenderDrawColor(r, 230, 236, 248, 255);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 14.0f, "Control Schedule u_t Parameters");
+
+        SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 45.0f, "Schedule Type:");
+        gfx::drawButton(r, typeRect(menu), controlScheduleName(draftType_), false);
+
+        char ampLine[64];
+        std::snprintf(ampLine, sizeof(ampLine), "Sine Amp: %.2f", draftParams_.sineAmp);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 75.0f, ampLine);
+        gfx::drawButton(r, ampMinusRect(menu), "-", draftParams_.sineAmp > kMinAmp + 1e-6);
+        gfx::drawButton(r, ampPlusRect(menu), "+", draftParams_.sineAmp < kMaxAmp - 1e-6);
+
+        char freqLine[64];
+        std::snprintf(freqLine, sizeof(freqLine), "Sine Freq: %.2f", draftParams_.sineFreq);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 105.0f, freqLine);
+        gfx::drawButton(r, freqMinusRect(menu), "-", draftParams_.sineFreq > kMinFreq + 1e-6);
+        gfx::drawButton(r, freqPlusRect(menu), "+", draftParams_.sineFreq < kMaxFreq - 1e-6);
+
+        char stepLine[64];
+        std::snprintf(stepLine, sizeof(stepLine), "Step Onset t_step: %zu", draftParams_.impulseStartStep);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 135.0f, stepLine);
+        gfx::drawButton(r, stepMinusRect(menu), "-", draftParams_.impulseStartStep > 0);
+        gfx::drawButton(r, stepPlusRect(menu), "+", draftParams_.impulseStartStep < kMaxImpulseStep);
+
+        gfx::drawButton(r, applyRect(menu), "Apply u_t", true);
+        gfx::drawButton(r, closeRect(menu), "Close", false);
+    }
+
+    bool ScheduleMenuPanel::handleClick(
+        float mx,
+        float my,
+        const SDL_FRect& menu,
+        IScheduleControl& scheduleControl
+    ) {
+        if (!open_) return false;
+        if (!gfx::containsPoint(menu, mx, my)) return false;
+
+        if (gfx::containsPoint(typeRect(menu), mx, my)) {
+            draftType_ = cycleType(draftType_);
+            return true;
+        }
+        if (gfx::containsPoint(ampMinusRect(menu), mx, my)) {
+            draftParams_.sineAmp = std::max(kMinAmp, std::round((draftParams_.sineAmp - kAmpStep) * 100.0) / 100.0);
+            return true;
+        }
+        if (gfx::containsPoint(ampPlusRect(menu), mx, my)) {
+            draftParams_.sineAmp = std::min(kMaxAmp, std::round((draftParams_.sineAmp + kAmpStep) * 100.0) / 100.0);
+            return true;
+        }
+        if (gfx::containsPoint(freqMinusRect(menu), mx, my)) {
+            draftParams_.sineFreq = std::max(kMinFreq, std::round((draftParams_.sineFreq - kFreqStep) * 100.0) / 100.0);
+            return true;
+        }
+        if (gfx::containsPoint(freqPlusRect(menu), mx, my)) {
+            draftParams_.sineFreq = std::min(kMaxFreq, std::round((draftParams_.sineFreq + kFreqStep) * 100.0) / 100.0);
+            return true;
+        }
+        if (gfx::containsPoint(stepMinusRect(menu), mx, my)) {
+            if (draftParams_.impulseStartStep > 0) --draftParams_.impulseStartStep;
+            return true;
+        }
+        if (gfx::containsPoint(stepPlusRect(menu), mx, my)) {
+            if (draftParams_.impulseStartStep < kMaxImpulseStep) ++draftParams_.impulseStartStep;
+            return true;
+        }
+        if (gfx::containsPoint(applyRect(menu), mx, my)) {
+            scheduleControl.applySchedule(draftType_, draftParams_);
+            open_ = false;
+            return true;
+        }
+        if (gfx::containsPoint(closeRect(menu), mx, my)) {
+            open_ = false;
+            return true;
+        }
+        return true;
+    }
+
     ActivationType TopologyMenuPanel::cycleActivation(ActivationType current) {
         switch (current) {
         case ActivationType::Linear:  return ActivationType::Sigmoid;
@@ -592,13 +1369,21 @@ namespace solid_xor_gui {
         }
     }
 
+    SystemRegimeType TopologyMenuPanel::cycleRegime(SystemRegimeType current) {
+        switch (current) {
+        case SystemRegimeType::Damped:      return SystemRegimeType::Oscillatory;
+        case SystemRegimeType::Oscillatory: return SystemRegimeType::Unstable;
+        case SystemRegimeType::Unstable:
+        default:                            return SystemRegimeType::Damped;
+        }
+    }
+
     void TopologyMenuPanel::ensureDraftActivationsMatch() {
         if (draftLayers_.size() < 2) return;
         std::size_t needed = draftLayers_.size() - 1;
         if (draftActivations_.size() == needed) return;
 
-        std::vector<ActivationType> updated(needed, ActivationType::Tanh);
-        updated.back() = ActivationType::Sigmoid;
+        std::vector<ActivationType> updated(needed, ActivationType::Linear);
         for (std::size_t i = 0; i < std::min(needed, draftActivations_.size()); ++i) {
             updated[i] = draftActivations_[i];
         }
@@ -614,36 +1399,40 @@ namespace solid_xor_gui {
             draftLayers_ = snap.layerSizes;
             draftActivations_ = snap.activations;
             draftLearningRate_ = snap.learningRate;
+            draftRegime_ = snap.regime;
             ensureDraftActivationsMatch();
         }
     }
 
+    SDL_FRect TopologyMenuPanel::regimeCycleRect(const SDL_FRect& menu) const {
+        return { menu.x + menu.w - 134.0f, menu.y + 36.0f, 118.0f, 22.0f };
+    }
     SDL_FRect TopologyMenuPanel::lrMinusRect(const SDL_FRect& menu) const {
-        return { menu.x + menu.w - 84.0f, menu.y + 38.0f, 30.0f, 22.0f };
+        return { menu.x + menu.w - 84.0f, menu.y + 62.0f, 30.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::lrPlusRect(const SDL_FRect& menu) const {
-        return { menu.x + menu.w - 46.0f, menu.y + 38.0f, 30.0f, 22.0f };
+        return { menu.x + menu.w - 46.0f, menu.y + 62.0f, 30.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::layerMinusRect(const SDL_FRect& menu) const {
-        return { menu.x + menu.w - 84.0f, menu.y + 66.0f, 30.0f, 22.0f };
+        return { menu.x + menu.w - 84.0f, menu.y + 88.0f, 30.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::layerPlusRect(const SDL_FRect& menu) const {
-        return { menu.x + menu.w - 46.0f, menu.y + 66.0f, 30.0f, 22.0f };
+        return { menu.x + menu.w - 46.0f, menu.y + 88.0f, 30.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::neuronMinusRect(const SDL_FRect& menu, std::size_t hiddenIdx) const {
-        float y = menu.y + 124.0f + static_cast<float>(hiddenIdx) * 32.0f;
+        float y = menu.y + 144.0f + static_cast<float>(hiddenIdx) * 32.0f;
         return { menu.x + menu.w - 176.0f, y, 28.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::neuronPlusRect(const SDL_FRect& menu, std::size_t hiddenIdx) const {
-        float y = menu.y + 124.0f + static_cast<float>(hiddenIdx) * 32.0f;
+        float y = menu.y + 144.0f + static_cast<float>(hiddenIdx) * 32.0f;
         return { menu.x + menu.w - 142.0f, y, 28.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::hiddenActRect(const SDL_FRect& menu, std::size_t hiddenIdx) const {
-        float y = menu.y + 124.0f + static_cast<float>(hiddenIdx) * 32.0f;
+        float y = menu.y + 144.0f + static_cast<float>(hiddenIdx) * 32.0f;
         return { menu.x + menu.w - 106.0f, y, 90.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::outputActRect(const SDL_FRect& menu) const {
-        return { menu.x + menu.w - 106.0f, menu.y + 94.0f, 90.0f, 22.0f };
+        return { menu.x + menu.w - 106.0f, menu.y + 116.0f, 90.0f, 22.0f };
     }
     SDL_FRect TopologyMenuPanel::applyRect(const SDL_FRect& menu) const {
         return { menu.x + 16.0f, menu.y + menu.h - 42.0f, 150.0f, 30.0f };
@@ -661,12 +1450,15 @@ namespace solid_xor_gui {
         SDL_RenderRect(r, &menu);
 
         SDL_SetRenderDrawColor(r, 230, 236, 248, 255);
-        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 12.0f, "Network Topology, Activations & LR");
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 12.0f, "Dynamics Regime, Topology & LR");
 
         SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 43.0f, "System Regime:");
+        gfx::drawButton(r, regimeCycleRect(menu), systemRegimeName(draftRegime_), false);
+
         char lrLine[64];
-        std::snprintf(lrLine, sizeof(lrLine), "Learning Rate: %.2f", draftLearningRate_);
-        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 45.0f, lrLine);
+        std::snprintf(lrLine, sizeof(lrLine), "Learning Rate: %.3f", draftLearningRate_);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 69.0f, lrLine);
         gfx::drawButton(r, lrMinusRect(menu), "-", draftLearningRate_ > kMinLr + 1e-6);
         gfx::drawButton(r, lrPlusRect(menu), "+", draftLearningRate_ < kMaxLr - 1e-6);
 
@@ -674,18 +1466,22 @@ namespace solid_xor_gui {
         char layerLine[64];
         std::snprintf(layerLine, sizeof(layerLine), "Hidden Layers: %zu (Total: %zu)",
             hiddenCount, draftLayers_.size());
-        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 73.0f, layerLine);
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 95.0f, layerLine);
         gfx::drawButton(r, layerMinusRect(menu), "-", hiddenCount > kMinHiddenLayers);
         gfx::drawButton(r, layerPlusRect(menu), "+", hiddenCount < kMaxHiddenLayers);
 
-        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 101.0f, "In=4 Out=1  Output Act:");
-        ActivationType outAct = draftActivations_.empty() ? ActivationType::Sigmoid : draftActivations_.back();
+        char outLine[64];
+        std::snprintf(outLine, sizeof(outLine), "In=%zu Out=%zu  OutAct:",
+            draftLayers_.front(), draftLayers_.back());
+        SDL_RenderDebugText(r, menu.x + 16.0f, menu.y + 122.0f, outLine);
+
+        ActivationType outAct = draftActivations_.empty() ? ActivationType::Linear : draftActivations_.back();
         gfx::drawButton(r, outputActRect(menu), gfx::activationName(outAct), false);
 
         for (std::size_t h = 0; h < hiddenCount; ++h) {
             std::size_t neurons = draftLayers_[h + 1];
-            ActivationType act = (h < draftActivations_.size()) ? draftActivations_[h] : ActivationType::Tanh;
-            float y = menu.y + 124.0f + static_cast<float>(h) * 32.0f;
+            ActivationType act = (h < draftActivations_.size()) ? draftActivations_[h] : ActivationType::Linear;
+            float y = menu.y + 144.0f + static_cast<float>(h) * 32.0f;
 
             char rowBuf[64];
             std::snprintf(rowBuf, sizeof(rowBuf), "H%zu: %zu n", h + 1, neurons);
@@ -714,12 +1510,16 @@ namespace solid_xor_gui {
         ensureDraftActivationsMatch();
         std::size_t hiddenCount = (draftLayers_.size() >= 2) ? (draftLayers_.size() - 2) : 0;
 
+        if (gfx::containsPoint(regimeCycleRect(menu), mx, my)) {
+            draftRegime_ = cycleRegime(draftRegime_);
+            return true;
+        }
         if (gfx::containsPoint(lrMinusRect(menu), mx, my)) {
-            draftLearningRate_ = std::max(kMinLr, std::round((draftLearningRate_ - kLrStep) * 100.0) / 100.0);
+            draftLearningRate_ = std::max(kMinLr, std::round((draftLearningRate_ - kLrStep) * 1000.0) / 1000.0);
             return true;
         }
         if (gfx::containsPoint(lrPlusRect(menu), mx, my)) {
-            draftLearningRate_ = std::min(kMaxLr, std::round((draftLearningRate_ + kLrStep) * 100.0) / 100.0);
+            draftLearningRate_ = std::min(kMaxLr, std::round((draftLearningRate_ + kLrStep) * 1000.0) / 1000.0);
             return true;
         }
         if (gfx::containsPoint(layerMinusRect(menu), mx, my)) {
@@ -731,8 +1531,8 @@ namespace solid_xor_gui {
         }
         if (gfx::containsPoint(layerPlusRect(menu), mx, my)) {
             if (hiddenCount < kMaxHiddenLayers) {
-                draftLayers_.insert(draftLayers_.end() - 1, 6);
-                draftActivations_.insert(draftActivations_.end() - 1, ActivationType::Tanh);
+                draftLayers_.insert(draftLayers_.end() - 1, 16);
+                draftActivations_.insert(draftActivations_.end() - 1, ActivationType::Linear);
                 ensureDraftActivationsMatch();
             }
             return true;
@@ -762,7 +1562,7 @@ namespace solid_xor_gui {
         if (gfx::containsPoint(applyRect(menu), mx, my)) {
             ensureDraftActivationsMatch();
             trainingControl.setAutoTrain(false);
-            topologyControl.applyTopology(draftLayers_, draftActivations_, draftLearningRate_);
+            topologyControl.applyTopology(draftLayers_, draftActivations_, draftLearningRate_, draftRegime_);
             open_ = false;
             return true;
         }
@@ -786,16 +1586,32 @@ namespace solid_xor_gui {
         l.rightX = static_cast<float>(winW) - (rightW + 16.0f);
 
         for (int i = 0; i < 4; ++i) {
-            l.bitButtons[i] = { l.rightX + static_cast<float>(i) * 66.0f, 48.0f, 58.0f, 26.0f };
+            float baseX = l.rightX + static_cast<float>(i) * 105.0f;
+            l.stateAdjustButtons[i * 2] = { baseX, 50.0f, 22.0f, 22.0f };
+            l.stateAdjustButtons[i * 2 + 1] = { baseX + 76.0f, 50.0f, 22.0f, 22.0f };
         }
 
+        for (int k = 0; k < 2; ++k) {
+            float baseX = l.rightX + static_cast<float>(k) * 106.0f;
+            l.controlAdjustButtons[k * 2] = { baseX, 74.0f, 18.0f, 20.0f };
+            l.controlAdjustButtons[k * 2 + 1] = { baseX + 78.0f, 74.0f, 18.0f, 20.0f };
+        }
+        l.btnSchedule = { l.rightX + 216.0f, 74.0f, 76.0f, 20.0f };
+        l.btnScheduleMenu = { l.rightX + 296.0f, 74.0f, 76.0f, 20.0f };
+        l.rolloutAdjustButtons[0] = { l.rightX + 376.0f, 74.0f, 20.0f, 20.0f };
+        l.rolloutAdjustButtons[1] = { l.rightX + 400.0f, 74.0f, 20.0f, 20.0f };
+
         float leftW = std::max(300.0f, l.rightX - 32.0f);
-        float netH = std::max(220.0f, static_cast<float>(winH) * 0.56f);
-        l.netPanel = { 16.0f, 84.0f, leftW, netH };
-        l.lossPanel = { 16.0f, l.netPanel.y + l.netPanel.h + 12.0f, leftW,
-                          std::max(110.0f, static_cast<float>(winH) - (l.netPanel.y + l.netPanel.h + 26.0f)) };
-        l.tablePanel = { l.rightX, 84.0f, rightW, std::max(260.0f, static_cast<float>(winH) - 100.0f) };
-        l.topologyMenu = { 24.0f, 52.0f, 430.0f, 384.0f };
+        float netH = std::max(200.0f, static_cast<float>(winH) * 0.45f);
+        float botH = std::max(120.0f, static_cast<float>(winH) - (88.0f + netH + 26.0f));
+        float halfLeftW = std::max(150.0f, (leftW - 12.0f) * 0.5f);
+
+        l.netPanel = { 16.0f, 88.0f, leftW, netH };
+        l.lossPanel = { 16.0f, l.netPanel.y + l.netPanel.h + 12.0f, halfLeftW, botH };
+        l.trajPlotPanel = { 16.0f + halfLeftW + 12.0f, l.netPanel.y + l.netPanel.h + 12.0f, halfLeftW, botH };
+        l.trajPanel = { l.rightX, 126.0f, rightW, std::max(260.0f, static_cast<float>(winH) - 142.0f) };
+        l.topologyMenu = { 24.0f, 52.0f, 430.0f, 404.0f };
+        l.scheduleMenu = { 466.0f, 52.0f, 340.0f, 224.0f };
         return l;
     }
 
@@ -803,13 +1619,15 @@ namespace solid_xor_gui {
         bool& running,
         PointerState& pointer,
         const UiLayout& layout,
-        const TruthTablePanel& tablePanel,
+        const TrajectoryPanel& trajPanel,
         TopologyMenuPanel& topologyMenu,
+        ScheduleMenuPanel& scheduleMenu,
         ErrorFunctionDropdown& errorDropdown,
         const IStateProvider& provider,
         ITrainingControl& trainingControl,
         ITopologyControl& topologyControl,
-        IErrorControl& errorControl
+        IErrorControl& errorControl,
+        IScheduleControl& scheduleControl
     ) const {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -822,9 +1640,9 @@ namespace solid_xor_gui {
             }
             else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 handleLeftClick(
-                    ev.button.x, ev.button.y, layout, tablePanel,
-                    topologyMenu, errorDropdown, provider,
-                    trainingControl, topologyControl, errorControl
+                    ev.button.x, ev.button.y, layout, trajPanel,
+                    topologyMenu, scheduleMenu, errorDropdown, provider,
+                    trainingControl, topologyControl, errorControl, scheduleControl
                 );
             }
         }
@@ -834,19 +1652,37 @@ namespace solid_xor_gui {
         float mx,
         float my,
         const UiLayout& layout,
-        const TruthTablePanel& tablePanel,
+        const TrajectoryPanel& trajPanel,
         TopologyMenuPanel& topologyMenu,
+        ScheduleMenuPanel& scheduleMenu,
         ErrorFunctionDropdown& errorDropdown,
         const IStateProvider& provider,
         ITrainingControl& trainingControl,
         ITopologyControl& topologyControl,
-        IErrorControl& errorControl
+        IErrorControl& errorControl,
+        IScheduleControl& scheduleControl
     ) const {
         if (errorDropdown.handleClick(mx, my, layout.errorDropdown, errorControl)) return;
+
+        if (gfx::containsPoint(layout.btnScheduleMenu, mx, my)) {
+            if (!scheduleMenu.isOpen()) {
+                scheduleMenu.syncFromSnapshot(provider.snapshot());
+                topologyMenu.setOpen(false);
+            }
+            scheduleMenu.toggleOpen();
+            return;
+        }
+
+        if (scheduleMenu.isOpen()) {
+            if (scheduleMenu.handleClick(mx, my, layout.scheduleMenu, scheduleControl)) {
+                return;
+            }
+        }
 
         if (gfx::containsPoint(layout.btnTopology, mx, my)) {
             if (!topologyMenu.isOpen()) {
                 topologyMenu.syncFromSnapshot(provider.snapshot());
+                scheduleMenu.setOpen(false);
             }
             topologyMenu.toggleOpen();
             return;
@@ -876,17 +1712,53 @@ namespace solid_xor_gui {
             trainingControl.reset();
             return;
         }
+        if (gfx::containsPoint(layout.btnSchedule, mx, my)) {
+            trainingControl.cycleControlSchedule();
+            return;
+        }
+        if (gfx::containsPoint(layout.rolloutAdjustButtons[0], mx, my)) {
+            std::size_t cur = provider.rolloutSteps();
+            trainingControl.setRolloutSteps(cur > ControlledDynamicsController::kMinRolloutSteps
+                ? cur - 2
+                : ControlledDynamicsController::kMinRolloutSteps);
+            return;
+        }
+        if (gfx::containsPoint(layout.rolloutAdjustButtons[1], mx, my)) {
+            std::size_t cur = provider.rolloutSteps();
+            trainingControl.setRolloutSteps(cur < ControlledDynamicsController::kMaxRolloutSteps
+                ? cur + 2
+                : ControlledDynamicsController::kMaxRolloutSteps);
+            return;
+        }
 
+        SimulationSnapshot snap = provider.snapshot();
         for (int i = 0; i < 4; ++i) {
-            if (gfx::containsPoint(layout.bitButtons[i], mx, my)) {
-                trainingControl.toggleLiveBit(static_cast<std::size_t>(i));
+            double cur = (static_cast<std::size_t>(i) < snap.liveState.size()) ? snap.liveState[i] : 0.0;
+            if (gfx::containsPoint(layout.stateAdjustButtons[i * 2], mx, my)) {
+                trainingControl.setLiveStateCoord(static_cast<std::size_t>(i), cur - 0.25);
+                return;
+            }
+            if (gfx::containsPoint(layout.stateAdjustButtons[i * 2 + 1], mx, my)) {
+                trainingControl.setLiveStateCoord(static_cast<std::size_t>(i), cur + 0.25);
                 return;
             }
         }
 
-        for (const auto& [rect, inputsVec] : tablePanel.clickableRows()) {
+        for (int k = 0; k < 2; ++k) {
+            double curU = (static_cast<std::size_t>(k) < snap.liveBaseControl.size()) ? snap.liveBaseControl[k] : 0.0;
+            if (gfx::containsPoint(layout.controlAdjustButtons[k * 2], mx, my)) {
+                trainingControl.setLiveControlCoord(static_cast<std::size_t>(k), curU - 0.25);
+                return;
+            }
+            if (gfx::containsPoint(layout.controlAdjustButtons[k * 2 + 1], mx, my)) {
+                trainingControl.setLiveControlCoord(static_cast<std::size_t>(k), curU + 0.25);
+                return;
+            }
+        }
+
+        for (const auto& [rect, stateVec] : trajPanel.clickableSamples()) {
             if (gfx::containsPoint(rect, mx, my)) {
-                trainingControl.setLiveInputs(inputsVec);
+                trainingControl.setLiveState(stateVec);
                 return;
             }
         }

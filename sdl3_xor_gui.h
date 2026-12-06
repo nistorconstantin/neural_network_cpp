@@ -4,10 +4,14 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,43 +24,177 @@ namespace solid_xor_gui {
         Huber
     };
 
+    enum class SystemRegimeType {
+        Damped,
+        Oscillatory,
+        Unstable
+    };
+
+    enum class ControlScheduleType {
+        Constant,
+        SineWave,
+        StepImpulse
+    };
+
+    struct ControlScheduleParams {
+        double sineAmp = 0.75;
+        double sineFreq = 0.45;
+        std::size_t impulseStartStep = 4;
+        double impulseJump = 0.90;
+    };
+
     const char* errorFunctionName(ErrorFunctionType fn);
+    const char* systemRegimeName(SystemRegimeType regime);
+    const char* controlScheduleName(ControlScheduleType sched);
     double computeErrorValue(ErrorFunctionType fn, double predicted, double target, double huberDelta = 0.5);
 
-    struct TruthTableRow {
-        std::size_t index = 0;
-        std::vector<double> inputs; // 4 bits
-        double target = 0.0;
-        double predicted = 0.0;
+    struct TrajectorySample {
+        std::size_t step = 0;
+        std::vector<double> state;     // x_t
+        std::vector<double> control;   // u_t at timeStep
+        std::vector<double> nextState; // x_{t+1} (true target)
+        std::vector<double> predicted; // y_hat_{t+1}
         double error = 0.0;
     };
 
-    class XorDataset {
+    struct NeuronSnapshot {
+        double output = 0.0;
+        double weightedSum = 0.0;
+        double bias = 0.0;
+        std::vector<double> weights;
+    };
+
+    struct LayerSnapshot {
+        std::vector<NeuronSnapshot> neurons;
+    };
+
+    struct NetworkGraphSnapshot {
+        std::vector<LayerSnapshot> layers;
+    };
+
+    class ControlSchedule {
     public:
-        static std::vector<std::pair<std::vector<double>, std::vector<double>>> build4BitTable();
+        explicit ControlSchedule(
+            ControlScheduleType type = ControlScheduleType::Constant,
+            ControlScheduleParams params = {}
+        );
+
+        ControlScheduleType type() const { return type_; }
+        void setType(ControlScheduleType type) { type_ = type; }
+        ControlScheduleType nextType() const;
+
+        const ControlScheduleParams& params() const { return params_; }
+        void setParams(const ControlScheduleParams& params);
+
+        std::vector<double> evaluate(
+            const std::vector<double>& baseControl,
+            std::size_t timeStep
+        ) const;
+
+    private:
+        ControlScheduleType type_ = ControlScheduleType::Constant;
+        ControlScheduleParams params_{};
+    };
+
+    class IDynamicsModel {
+    public:
+        virtual ~IDynamicsModel() = default;
+        virtual std::size_t stateDim() const = 0;
+        virtual std::size_t controlDim() const = 0;
+        virtual std::vector<double> step(
+            const std::vector<double>& state,
+            const std::vector<double>& control,
+            std::size_t timeStep
+        ) const = 0;
+        virtual std::vector<std::pair<std::vector<double>, std::vector<double>>> generateDataset(
+            std::size_t numTrajectories,
+            std::size_t horizon,
+            const ControlSchedule& schedule,
+            std::mt19937& rng
+        ) const = 0;
+    };
+
+    // Discrete-time controlled linear system: x_{t+1} = A * x_t + B * u_t + b
+    class ControlledLinearDynamics final : public IDynamicsModel {
+    public:
+        ControlledLinearDynamics(
+            std::vector<std::vector<double>> matrixA,
+            std::vector<std::vector<double>> matrixB,
+            std::vector<double> biasVec = {}
+        );
+
+        static ControlledLinearDynamics fromRegime(SystemRegimeType regime);
+
+        std::size_t stateDim() const override;
+        std::size_t controlDim() const override;
+        std::vector<double> step(
+            const std::vector<double>& state,
+            const std::vector<double>& control,
+            std::size_t timeStep
+        ) const override;
+        std::vector<std::pair<std::vector<double>, std::vector<double>>> generateDataset(
+            std::size_t numTrajectories,
+            std::size_t horizon,
+            const ControlSchedule& schedule,
+            std::mt19937& rng
+        ) const override;
+
+        static std::vector<double> packInput(
+            const std::vector<double>& state,
+            const std::vector<double>& control
+        );
+
+    private:
+        std::vector<std::vector<double>> A_; // n x n
+        std::vector<std::vector<double>> B_; // n x m
+        std::vector<double> b_;              // n
+    };
+
+    class DynamicsEvaluator {
+    public:
+        std::vector<TrajectorySample> rolloutClosedLoop(
+            Network& net,
+            const IDynamicsModel& dynamics,
+            const std::vector<double>& initialState,
+            const std::vector<double>& baseControl,
+            const ControlSchedule& schedule,
+            std::size_t steps,
+            ErrorFunctionType errFn
+        ) const;
     };
 
     struct SimulationSnapshot {
         std::vector<std::size_t> layerSizes;
         std::vector<ActivationType> activations;
         ErrorFunctionType errorFunction = ErrorFunctionType::MSE;
-        double learningRate = 0.5;
+        SystemRegimeType regime = SystemRegimeType::Damped;
+        ControlScheduleType scheduleType = ControlScheduleType::Constant;
+        ControlScheduleParams scheduleParams{};
+        double learningRate = 0.015;
         int currentEpoch = 0;
         int targetEpochs = 15000;
-        int stepsPerFrame = 80;
+        int stepsPerFrame = 60;
+        std::size_t rolloutSteps = 16;
         double currentLoss = 0.0;
         bool autoTrain = false;
-        std::vector<double> liveInputs{ 0.0, 0.0, 0.0, 0.0 };
+        std::vector<double> liveState;
+        std::vector<double> liveBaseControl;
+        std::vector<double> liveScheduledControl;
         std::vector<double> lossHistory;
-        const Network* network = nullptr;
+        NetworkGraphSnapshot graphSnapshot;
+        const ControlledLinearDynamics* dynamics = nullptr;
     };
 
     class IStateProvider {
     public:
         virtual ~IStateProvider() = default;
         virtual SimulationSnapshot snapshot() const = 0;
-        virtual double predict(const std::vector<double>& inputs) const = 0;
-        virtual std::vector<TruthTableRow> evaluateTruthTable() const = 0;
+        virtual std::size_t rolloutSteps() const = 0;
+        virtual std::vector<double> predictNextState(
+            const std::vector<double>& state,
+            const std::vector<double>& control
+        ) const = 0;
+        virtual std::vector<TrajectorySample> rolloutFromLiveState(std::size_t steps) const = 0;
     };
 
     class ITrainingControl {
@@ -66,8 +204,11 @@ namespace solid_xor_gui {
         virtual void setAutoTrain(bool enabled) = 0;
         virtual void stepEpochs(int count) = 0;
         virtual void reset() = 0;
-        virtual void toggleLiveBit(std::size_t index) = 0;
-        virtual void setLiveInputs(const std::vector<double>& inputs) = 0;
+        virtual void setLiveStateCoord(std::size_t index, double value) = 0;
+        virtual void setLiveState(const std::vector<double>& state) = 0;
+        virtual void setLiveControlCoord(std::size_t index, double value) = 0;
+        virtual void cycleControlSchedule() = 0;
+        virtual void setRolloutSteps(std::size_t steps) = 0;
         virtual void tick() = 0;
     };
 
@@ -77,7 +218,8 @@ namespace solid_xor_gui {
         virtual void applyTopology(
             const std::vector<std::size_t>& newLayerSizes,
             const std::vector<ActivationType>& newActivations,
-            double newLearningRate
+            double newLearningRate,
+            SystemRegimeType newRegime
         ) = 0;
     };
 
@@ -87,63 +229,104 @@ namespace solid_xor_gui {
         virtual void setErrorFunction(ErrorFunctionType fn) = 0;
     };
 
-    class XorTrainerController final
+    class IScheduleControl {
+    public:
+        virtual ~IScheduleControl() = default;
+        virtual void applySchedule(ControlScheduleType type, const ControlScheduleParams& params) = 0;
+    };
+
+    class ControlledDynamicsController final
         : public IStateProvider,
         public ITrainingControl,
         public ITopologyControl,
-        public IErrorControl {
+        public IErrorControl,
+        public IScheduleControl {
     public:
-        XorTrainerController(
+        static constexpr std::size_t kMinRolloutSteps = 4;
+        static constexpr std::size_t kMaxRolloutSteps = 32;
+        static constexpr std::size_t kDefaultRolloutSteps = 16;
+
+        ControlledDynamicsController(
             std::vector<std::size_t> hiddenAndOutSizes,
             std::vector<ActivationType> activations,
             double learningRate,
             int targetEpochs,
             int stepsPerFrame,
-            ErrorFunctionType errorFunction = ErrorFunctionType::MSE
+            SystemRegimeType regime = SystemRegimeType::Damped,
+            ErrorFunctionType errorFunction = ErrorFunctionType::MSE,
+            ControlScheduleType scheduleType = ControlScheduleType::Constant,
+            ControlScheduleParams scheduleParams = {},
+            std::size_t rolloutSteps = kDefaultRolloutSteps
         );
+
+        ~ControlledDynamicsController() override;
 
         void reset() override;
         void stepEpochs(int count) override;
         void toggleAutoTrain() override;
         void setAutoTrain(bool enabled) override;
-        void toggleLiveBit(std::size_t index) override;
-        void setLiveInputs(const std::vector<double>& inputs) override;
+        void setLiveStateCoord(std::size_t index, double value) override;
+        void setLiveState(const std::vector<double>& state) override;
+        void setLiveControlCoord(std::size_t index, double value) override;
+        void cycleControlSchedule() override;
+        void setRolloutSteps(std::size_t steps) override;
         void tick() override;
         void applyTopology(
             const std::vector<std::size_t>& newLayerSizes,
             const std::vector<ActivationType>& newActivations,
-            double newLearningRate
+            double newLearningRate,
+            SystemRegimeType newRegime
         ) override;
         void setErrorFunction(ErrorFunctionType fn) override;
+        void applySchedule(ControlScheduleType type, const ControlScheduleParams& params) override;
 
         SimulationSnapshot snapshot() const override;
-        double predict(const std::vector<double>& inputs) const override;
-        std::vector<TruthTableRow> evaluateTruthTable() const override;
+        std::size_t rolloutSteps() const override;
+        std::vector<double> predictNextState(
+            const std::vector<double>& state,
+            const std::vector<double>& control
+        ) const override;
+        std::vector<TrajectorySample> rolloutFromLiveState(std::size_t steps) const override;
 
     private:
-        double computeDatasetError() const;
+        void workerLoop();
+        void rebuildDatasetLocked();
+        void resetLocked();
+        double computeDatasetErrorLocked() const;
         std::vector<std::size_t> fitIoDimensions(const std::vector<std::size_t>& candidateSizes) const;
         std::vector<ActivationType> normalizeActivations(
             std::size_t numLayers,
             const std::vector<ActivationType>& candidate
         ) const;
 
+        mutable std::mutex mtx_;
+        std::condition_variable cv_;
+        std::atomic<bool> stopWorker_{ false };
+        int queuedEpochs_ = 0;
+
+        SystemRegimeType regime_;
+        ControlSchedule schedule_;
+        ControlledLinearDynamics dynamics_;
         std::vector<std::size_t> layerSizes_;
         std::vector<ActivationType> activations_;
         ErrorFunctionType errorFunction_;
         double learningRate_;
         int targetEpochs_;
         int stepsPerFrame_;
+        std::size_t rolloutSteps_ = kDefaultRolloutSteps;
         int currentEpoch_ = 0;
         double currentLoss_ = 0.0;
         bool autoTrain_ = false;
 
-        std::vector<double> liveInputs_{ 0.0, 0.0, 0.0, 0.0 };
+        std::vector<double> liveState_{ 1.0, -0.5, 0.5, 0.25 };
+        std::vector<double> liveBaseControl_{ 0.5, -0.25 };
         std::vector<double> lossHistory_;
         std::vector<std::pair<std::vector<double>, std::vector<double>>> dataset_;
         std::unique_ptr<Network> net_;
         std::mt19937 rng_{ 123 };
         std::vector<std::size_t> indices_;
+        DynamicsEvaluator evaluator_;
+        std::thread worker_;
     };
 
     struct PointerState {
@@ -182,9 +365,19 @@ namespace solid_xor_gui {
         ) override;
     };
 
-    class TruthTablePanel final : public IRenderPanel {
+    class TrajectoryPlotPanel final : public IRenderPanel {
     public:
-        const std::vector<std::pair<SDL_FRect, std::vector<double>>>& clickableRows() const;
+        void render(
+            SDL_Renderer* renderer,
+            const SDL_FRect& bounds,
+            const IStateProvider& state,
+            const PointerState& pointer
+        ) override;
+    };
+
+    class TrajectoryPanel final : public IRenderPanel {
+    public:
+        const std::vector<std::pair<SDL_FRect, std::vector<double>>>& clickableSamples() const;
 
         void render(
             SDL_Renderer* renderer,
@@ -194,7 +387,7 @@ namespace solid_xor_gui {
         ) override;
 
     private:
-        std::vector<std::pair<SDL_FRect, std::vector<double>>> rowHitboxes_;
+        std::vector<std::pair<SDL_FRect, std::vector<double>>> sampleHitboxes_;
     };
 
     class ErrorFunctionDropdown final {
@@ -219,15 +412,51 @@ namespace solid_xor_gui {
         SDL_FRect optionRect(const SDL_FRect& anchor, std::size_t idx) const;
     };
 
+    class ScheduleMenuPanel final {
+    public:
+        static constexpr double kMinAmp = 0.05;
+        static constexpr double kMaxAmp = 2.00;
+        static constexpr double kAmpStep = 0.05;
+        static constexpr double kMinFreq = 0.05;
+        static constexpr double kMaxFreq = 1.50;
+        static constexpr double kFreqStep = 0.05;
+        static constexpr std::size_t kMaxImpulseStep = 15;
+
+        bool isOpen() const;
+        void setOpen(bool open);
+        void toggleOpen();
+        void syncFromSnapshot(const SimulationSnapshot& snap);
+
+        void render(SDL_Renderer* renderer, const SDL_FRect& menuRect) const;
+        bool handleClick(float mx, float my, const SDL_FRect& menuRect, IScheduleControl& scheduleControl);
+
+    private:
+        bool open_ = false;
+        ControlScheduleType draftType_ = ControlScheduleType::SineWave;
+        ControlScheduleParams draftParams_{};
+
+        static ControlScheduleType cycleType(ControlScheduleType t);
+
+        SDL_FRect typeRect(const SDL_FRect& menu) const;
+        SDL_FRect ampMinusRect(const SDL_FRect& menu) const;
+        SDL_FRect ampPlusRect(const SDL_FRect& menu) const;
+        SDL_FRect freqMinusRect(const SDL_FRect& menu) const;
+        SDL_FRect freqPlusRect(const SDL_FRect& menu) const;
+        SDL_FRect stepMinusRect(const SDL_FRect& menu) const;
+        SDL_FRect stepPlusRect(const SDL_FRect& menu) const;
+        SDL_FRect applyRect(const SDL_FRect& menu) const;
+        SDL_FRect closeRect(const SDL_FRect& menu) const;
+    };
+
     class TopologyMenuPanel final {
     public:
         static constexpr std::size_t kMinHiddenLayers = 1;
         static constexpr std::size_t kMaxHiddenLayers = 5;
         static constexpr std::size_t kMinNeurons = 1;
         static constexpr std::size_t kMaxNeurons = 32;
-        static constexpr double kMinLr = 0.01;
-        static constexpr double kMaxLr = 2.00;
-        static constexpr double kLrStep = 0.05;
+        static constexpr double kMinLr = 0.001;
+        static constexpr double kMaxLr = 0.200;
+        static constexpr double kLrStep = 0.005;
 
         bool isOpen() const;
         void setOpen(bool open);
@@ -245,15 +474,18 @@ namespace solid_xor_gui {
 
     private:
         bool open_ = false;
-        std::vector<std::size_t> draftLayers_{ 4, 8, 4, 1 };
+        SystemRegimeType draftRegime_ = SystemRegimeType::Damped;
+        std::vector<std::size_t> draftLayers_{ 6, 16, 16, 4 };
         std::vector<ActivationType> draftActivations_{
-            ActivationType::Tanh, ActivationType::Tanh, ActivationType::Sigmoid
+            ActivationType::Linear, ActivationType::Linear, ActivationType::Linear
         };
-        double draftLearningRate_ = 0.5;
+        double draftLearningRate_ = 0.015;
 
         static ActivationType cycleActivation(ActivationType current);
+        static SystemRegimeType cycleRegime(SystemRegimeType current);
         void ensureDraftActivationsMatch();
 
+        SDL_FRect regimeCycleRect(const SDL_FRect& menu) const;
         SDL_FRect lrMinusRect(const SDL_FRect& menu) const;
         SDL_FRect lrPlusRect(const SDL_FRect& menu) const;
         SDL_FRect layerMinusRect(const SDL_FRect& menu) const;
@@ -273,11 +505,17 @@ namespace solid_xor_gui {
         SDL_FRect btnReset{};
         SDL_FRect btnTopology{};
         SDL_FRect errorDropdown{};
-        SDL_FRect bitButtons[4]{};
+        SDL_FRect stateAdjustButtons[8]{};    // - / + for x0..x3
+        SDL_FRect controlAdjustButtons[4]{};  // - / + for base u0..u1
+        SDL_FRect rolloutAdjustButtons[2]{};  // - / + for rollout step count
+        SDL_FRect btnSchedule{};              // Cycle Constant / SineWave / StepImpulse
+        SDL_FRect btnScheduleMenu{};          // Open schedule parameter menu
         SDL_FRect netPanel{};
         SDL_FRect lossPanel{};
-        SDL_FRect tablePanel{};
+        SDL_FRect trajPlotPanel{};            // Visual plot of u_t and x_t over time
+        SDL_FRect trajPanel{};                // Step-by-step rollout rows
         SDL_FRect topologyMenu{};
+        SDL_FRect scheduleMenu{};
         float rightX = 0.0f;
     };
 
@@ -289,13 +527,15 @@ namespace solid_xor_gui {
             bool& running,
             PointerState& pointer,
             const UiLayout& layout,
-            const TruthTablePanel& tablePanel,
+            const TrajectoryPanel& trajPanel,
             TopologyMenuPanel& topologyMenu,
+            ScheduleMenuPanel& scheduleMenu,
             ErrorFunctionDropdown& errorDropdown,
             const IStateProvider& provider,
             ITrainingControl& trainingControl,
             ITopologyControl& topologyControl,
-            IErrorControl& errorControl
+            IErrorControl& errorControl,
+            IScheduleControl& scheduleControl
         ) const;
 
     private:
@@ -303,13 +543,15 @@ namespace solid_xor_gui {
             float mx,
             float my,
             const UiLayout& layout,
-            const TruthTablePanel& tablePanel,
+            const TrajectoryPanel& trajPanel,
             TopologyMenuPanel& topologyMenu,
+            ScheduleMenuPanel& scheduleMenu,
             ErrorFunctionDropdown& errorDropdown,
             const IStateProvider& provider,
             ITrainingControl& trainingControl,
             ITopologyControl& topologyControl,
-            IErrorControl& errorControl
+            IErrorControl& errorControl,
+            IScheduleControl& scheduleControl
         ) const;
     };
 

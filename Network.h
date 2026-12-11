@@ -5,6 +5,18 @@
 #include <cstddef>
 #include <random>
 
+enum class ErrorFunctionType {
+    MSE,
+    MAE,
+    BCE,
+    Huber
+};
+
+struct LossConfig {
+    ErrorFunctionType type = ErrorFunctionType::MSE;
+    double huberDelta = 0.5;
+};
+
 class Network {
 public:
     Network(
@@ -18,7 +30,17 @@ public:
 
     std::vector<double> predict(const std::vector<double>& input);
 
-    double train(const std::vector<double>& input, const std::vector<double>& target);
+    double train(
+        const std::vector<double>& input,
+        const std::vector<double>& target,
+        const LossConfig& lossConfig = {}
+    );
+
+    double trainBatch(
+        const std::vector<std::vector<double>>& inputs,
+        const std::vector<std::vector<double>>& targets,
+        const LossConfig& lossConfig = {}
+    );
 
     double lastLoss() const;
 
@@ -30,7 +52,6 @@ private:
     double lastLoss_;
 
     static double sigmoid(double value);
-    static double sigmoidDerivativeFromOutput(double output);
 
     static double meanSquaredError(
         const std::vector<double>& predicted,
@@ -38,9 +59,9 @@ private:
     );
     std::vector<double> computeOutputDelta(
         const std::vector<double>& output,
-        const std::vector<double>& target
+        const std::vector<double>& target,
+        const LossConfig& lossConfig
     );
-
     std::vector<double> computeHiddenDelta(
         const Layer& currentLayer,
         const Layer& nextLayer,

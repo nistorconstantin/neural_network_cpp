@@ -1,13 +1,36 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "sdl3_xor_gui.h"
 #include "Layer.h"
-#include "Neuron.h"
+#include "Network.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
 
 namespace solid_xor_gui {
+
+    namespace {
+
+        SDL_Rect toSdlRect(const SDL_FRect& r) {
+            return SDL_Rect{
+                static_cast<int>(std::floor(r.x)),
+                static_cast<int>(std::floor(r.y)),
+                static_cast<int>(std::ceil(r.w)),
+                static_cast<int>(std::ceil(r.h))
+            };
+        }
+
+        bool rectsIntersect(const SDL_FRect& a, const SDL_FRect& b) {
+            return (a.x < b.x + b.w) && (a.x + a.w > b.x) &&
+                (a.y < b.y + b.h) && (a.y + a.h > b.y);
+        }
+
+    } // namespace
 
     constexpr ErrorFunctionType ErrorFunctionDropdown::kOptions[4];
 
@@ -52,7 +75,7 @@ namespace solid_xor_gui {
         }
         case ErrorFunctionType::Huber: {
             double err = std::fabs(target - predicted);
-            double delta = std::max(1e-6, huberDelta);
+            double delta = (std::max)(1e-6, huberDelta);
             if (err <= delta) {
                 return 0.5 * err * err;
             }
@@ -83,7 +106,7 @@ namespace solid_xor_gui {
     void ControlSchedule::setParams(const ControlScheduleParams& params) {
         params_.sineAmp = std::clamp(params.sineAmp, ScheduleMenuPanel::kMinAmp, ScheduleMenuPanel::kMaxAmp);
         params_.sineFreq = std::clamp(params.sineFreq, ScheduleMenuPanel::kMinFreq, ScheduleMenuPanel::kMaxFreq);
-        params_.impulseStartStep = std::min(params.impulseStartStep, ScheduleMenuPanel::kMaxImpulseStep);
+        params_.impulseStartStep = (std::min)(params.impulseStartStep, ScheduleMenuPanel::kMaxImpulseStep);
         params_.impulseJump = std::clamp(params.impulseJump, -2.5, 2.5);
     }
 
@@ -266,7 +289,7 @@ namespace solid_xor_gui {
             );
 
             double stepErr = 0.0;
-            std::size_t dim = std::max(trueNext.size(), predNext.size());
+            std::size_t dim = (std::max)(trueNext.size(), predNext.size());
             for (std::size_t d = 0; d < dim; ++d) {
                 double yHat = (d < predNext.size()) ? predNext[d] : 0.0;
                 double yTrue = (d < trueNext.size()) ? trueNext[d] : 0.0;
@@ -274,7 +297,7 @@ namespace solid_xor_gui {
             }
             if (dim > 0) stepErr /= static_cast<double>(dim);
 
-            traj.push_back(TrajectorySample{ t, predCur, uT, trueNext, predNext, stepErr });
+            traj.push_back(TrajectorySample{ t, predCur, trueCur, uT, trueNext, predNext, stepErr });
             trueCur = std::move(trueNext);
             predCur = predNext.empty() ? std::vector<double>(dynamics.stateDim(), 0.0) : std::move(predNext);
         }
@@ -327,6 +350,9 @@ namespace solid_xor_gui {
     }
 
     void ControlledDynamicsController::workerLoop() {
+        std::vector<std::vector<double>> batchInputs;
+        std::vector<std::vector<double>> batchTargets;
+
         while (true) {
             bool didWork = false;
             {
@@ -354,9 +380,20 @@ namespace solid_xor_gui {
                 if (didWork) {
                     ++currentEpoch_;
                     std::shuffle(indices_.begin(), indices_.end(), rng_);
+
+                    LossConfig lossCfg;
+                    lossCfg.type = errorFunction_;
+                    lossCfg.huberDelta = 0.5;
+
+                    batchInputs.clear();
+                    batchTargets.clear();
+                    batchInputs.reserve(indices_.size());
+                    batchTargets.reserve(indices_.size());
                     for (std::size_t idx : indices_) {
-                        net_->train(dataset_[idx].first, dataset_[idx].second);
+                        batchInputs.push_back(dataset_[idx].first);
+                        batchTargets.push_back(dataset_[idx].second);
                     }
+                    net_->trainBatch(batchInputs, batchTargets, lossCfg);
 
                     bool isMilestone = (currentEpoch_ == 1) ||
                         (currentEpoch_ % 25 == 0) ||
@@ -384,7 +421,7 @@ namespace solid_xor_gui {
     std::vector<std::size_t> ControlledDynamicsController::fitIoDimensions(
         const std::vector<std::size_t>& candidateSizes
     ) const {
-        std::size_t n = std::max<std::size_t>(1, dynamics_.stateDim());
+        std::size_t n = (std::max)(std::size_t{ 1 }, dynamics_.stateDim());
         std::size_t inDim = n + dynamics_.controlDim();
         if (candidateSizes.size() < 2) {
             return { inDim, 16, n };
@@ -402,7 +439,7 @@ namespace solid_xor_gui {
         if (numLayers < 2) return {};
         std::size_t needed = numLayers - 1;
         std::vector<ActivationType> result(needed, ActivationType::Linear);
-        for (std::size_t i = 0; i < std::min(needed, candidate.size()); ++i) {
+        for (std::size_t i = 0; i < (std::min)(needed, candidate.size()); ++i) {
             result[i] = candidate[i];
         }
         return result;
@@ -560,7 +597,12 @@ namespace solid_xor_gui {
         std::vector<double> u0 = schedule_.evaluate(liveBaseControl_, 0);
 
         NetworkGraphSnapshot netSnap;
+        std::vector<TrajectorySample> rolloutSnap;
         if (net_) {
+            rolloutSnap = evaluator_.rolloutClosedLoop(
+                *net_, dynamics_, liveState_, liveBaseControl_, schedule_, rolloutSteps_, errorFunction_
+            );
+
             const auto& layers = net_->layers();
             netSnap.layers.reserve(layers.size());
             for (const auto& layer : layers) {
@@ -597,6 +639,7 @@ namespace solid_xor_gui {
             liveBaseControl_,
             std::move(u0),
             lossHistory_,
+            std::move(rolloutSnap),
             std::move(netSnap),
             &dynamics_
         };
@@ -624,7 +667,7 @@ namespace solid_xor_gui {
         double total = 0.0;
         for (const auto& [xPacked, targetNext] : dataset_) {
             std::vector<double> pred = net_->predict(xPacked);
-            std::size_t dim = std::max(targetNext.size(), pred.size());
+            std::size_t dim = (std::max)(targetNext.size(), pred.size());
             double sampleErr = 0.0;
             for (std::size_t d = 0; d < dim; ++d) {
                 double yHat = (d < pred.size()) ? pred[d] : 0.0;
@@ -694,7 +737,44 @@ namespace solid_xor_gui {
             }
         }
 
+        void drawVerticalScrollbar(
+            SDL_Renderer* r,
+            const SDL_FRect& panel,
+            float scrollOffset,
+            float maxScroll
+        ) {
+            if (maxScroll <= 0.5f || panel.h <= 28.0f) return;
+
+            SDL_FRect track{
+                panel.x + panel.w - 8.0f,
+                panel.y + 6.0f,
+                5.0f,
+                panel.h - 12.0f
+            };
+            float contentH = panel.h + maxScroll;
+            float ratio = std::clamp(panel.h / contentH, 0.12f, 1.0f);
+            float thumbH = (std::max)(18.0f, track.h * ratio);
+            thumbH = (std::min)(thumbH, track.h);
+            float travel = (std::max)(0.0f, track.h - thumbH);
+            float frac = std::clamp(scrollOffset / maxScroll, 0.0f, 1.0f);
+            SDL_FRect thumb{
+                track.x,
+                track.y + frac * travel,
+                track.w,
+                thumbH
+            };
+
+            SDL_SetRenderDrawColor(r, 20, 30, 56, 210);
+            SDL_RenderFillRect(r, &track);
+            SDL_SetRenderDrawColor(r, 56, 189, 248, 220);
+            SDL_RenderFillRect(r, &thumb);
+        }
+
     } // namespace gfx
+
+    void NetworkGraphPanel::scrollVerticalBy(float deltaPixels) {
+        verticalScroll_ = std::clamp(verticalScroll_ + deltaPixels, 0.0f, maxVerticalScroll_);
+    }
 
     void NetworkGraphPanel::render(
         SDL_Renderer* r,
@@ -706,6 +786,15 @@ namespace solid_xor_gui {
         SimulationSnapshot snap = state.snapshot();
         if (snap.graphSnapshot.layers.empty() || snap.layerSizes.empty()) return;
 
+        constexpr float kMinContentH = 230.0f;
+        float contentH = (std::max)(panel.h, kMinContentH);
+        maxVerticalScroll_ = (std::max)(0.0f, contentH - panel.h);
+        verticalScroll_ = std::clamp(verticalScroll_, 0.0f, maxVerticalScroll_);
+        float yOff = -verticalScroll_;
+
+        SDL_Rect clip = toSdlRect(panel);
+        SDL_SetRenderClipRect(r, &clip);
+
         std::vector<double> inputSlice = ControlledLinearDynamics::packInput(
             snap.liveState, snap.liveScheduledControl
         );
@@ -713,6 +802,7 @@ namespace solid_xor_gui {
         struct NodeVisual {
             float x = 0.0f, y = 0.0f, rad = 8.0f;
             double output = 0.0, z = 0.0, bias = 0.0;
+            bool isInput = false;
             std::string label, act;
             std::vector<double> weights;
         };
@@ -727,12 +817,12 @@ namespace solid_xor_gui {
         for (std::size_t l = 0; l < snap.layerSizes.size(); ++l) {
             std::size_t count = snap.layerSizes[l];
             float x = panel.x + padX + static_cast<float>(l) * colGap;
-            float rowGap = (count > 1) ? ((panel.h - padY * 2.0f) / static_cast<float>(count - 1)) : 0.0f;
+            float rowGap = (count > 1) ? ((contentH - padY * 2.0f) / static_cast<float>(count - 1)) : 0.0f;
 
             for (std::size_t n = 0; n < count; ++n) {
-                float y = (count == 1)
-                    ? (panel.y + panel.h * 0.5f)
-                    : (panel.y + padY + static_cast<float>(n) * rowGap);
+                float y = ((count == 1)
+                    ? (panel.y + contentH * 0.5f)
+                    : (panel.y + padY + static_cast<float>(n) * rowGap)) + yOff;
                 float rad = (count > 12) ? 6.0f : ((count > 8) ? 7.5f : 11.0f);
 
                 NodeVisual nv{};
@@ -741,6 +831,7 @@ namespace solid_xor_gui {
                 nv.rad = rad;
 
                 if (l == 0) {
+                    nv.isInput = true;
                     nv.output = (n < inputSlice.size()) ? inputSlice[n] : 0.0;
                     nv.z = nv.output;
                     nv.bias = 0.0;
@@ -769,7 +860,7 @@ namespace solid_xor_gui {
                 (l == 0) ? "[x_t,u_t]" : ((l == snap.layerSizes.size() - 1) ? "Next x_{t+1}" : "Hidden"),
                 count);
             SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
-            SDL_RenderDebugText(r, x - 34.0f, panel.y + 10.0f, hdr);
+            SDL_RenderDebugText(r, x - 34.0f, panel.y + 10.0f + yOff, hdr);
         }
 
         for (std::size_t l = 1; l < grid.size(); ++l) {
@@ -778,7 +869,7 @@ namespace solid_xor_gui {
                 for (std::size_t prev = 0; prev < grid[l - 1].size(); ++prev) {
                     const auto& src = grid[l - 1][prev];
                     double wt = (prev < dst.weights.size()) ? dst.weights[prev] : 0.0;
-                    double mag = std::min(1.0, std::fabs(wt) / 1.5);
+                    double mag = (std::min)(1.0, std::fabs(wt) / 1.5);
                     if (mag < 0.04) continue;
                     Uint8 alpha = static_cast<Uint8>(35 + mag * 195);
                     SDL_SetRenderDrawColor(r, wt >= 0.0 ? 34 : 251, wt >= 0.0 ? 211 : 113, wt >= 0.0 ? 238 : 133, alpha);
@@ -790,14 +881,20 @@ namespace solid_xor_gui {
         const NodeVisual* hovered = nullptr;
         for (const auto& col : grid) {
             for (const auto& nv : col) {
-                float actMag = static_cast<float>(std::min(1.0, std::fabs(nv.output) / 2.0));
+                float actMag = static_cast<float>((std::min)(1.0, std::fabs(nv.output) / 2.0));
                 Uint8 fillA = static_cast<Uint8>(75 + actMag * 180);
-                gfx::drawFilledCircle(r, nv.x, nv.y, nv.rad, 56, 189, 248, fillA);
+                if (nv.isInput) {
+                    gfx::drawFilledCircle(r, nv.x, nv.y, nv.rad, 52, 211, 153, fillA);
+                }
+                else {
+                    gfx::drawFilledCircle(r, nv.x, nv.y, nv.rad, 56, 189, 248, fillA);
+                }
                 gfx::drawCircleRing(r, nv.x, nv.y, nv.rad, 230, 236, 248, 255);
 
                 float dx = pointer.x - nv.x;
                 float dy = pointer.y - nv.y;
-                if (dx * dx + dy * dy <= (nv.rad + 4.0f) * (nv.rad + 4.0f)) {
+                if (gfx::containsPoint(panel, pointer.x, pointer.y) &&
+                    dx * dx + dy * dy <= (nv.rad + 4.0f) * (nv.rad + 4.0f)) {
                     hovered = &nv;
                 }
             }
@@ -805,8 +902,8 @@ namespace solid_xor_gui {
 
         if (hovered) {
             SDL_FRect tip{
-                std::min(pointer.x + 14.0f, panel.x + panel.w - 190.0f),
-                std::min(pointer.y + 14.0f, panel.y + panel.h - 72.0f),
+                (std::min)(pointer.x + 14.0f, panel.x + panel.w - 190.0f),
+                (std::min)(pointer.y + 14.0f, panel.y + panel.h - 72.0f),
                 180.0f, 64.0f
             };
             SDL_SetRenderDrawColor(r, 9, 14, 28, 245);
@@ -823,6 +920,13 @@ namespace solid_xor_gui {
             SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 24.0f, l2);
             SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 40.0f, l3);
         }
+
+        gfx::drawVerticalScrollbar(r, panel, verticalScroll_, maxVerticalScroll_);
+        SDL_SetRenderClipRect(r, nullptr);
+    }
+
+    void LossChartPanel::scrollVerticalBy(float deltaPixels) {
+        verticalScroll_ = std::clamp(verticalScroll_ + deltaPixels, 0.0f, maxVerticalScroll_);
     }
 
     void LossChartPanel::render(
@@ -834,41 +938,162 @@ namespace solid_xor_gui {
         gfx::drawPanelBox(r, panel);
         SimulationSnapshot snap = state.snapshot();
 
+        constexpr float kMinContentH = 140.0f;
+        float contentH = (std::max)(panel.h, kMinContentH);
+        maxVerticalScroll_ = (std::max)(0.0f, contentH - panel.h);
+        verticalScroll_ = std::clamp(verticalScroll_, 0.0f, maxVerticalScroll_);
+        float yOff = -verticalScroll_;
+
+        SDL_Rect clip = toSdlRect(panel);
+        SDL_SetRenderClipRect(r, &clip);
+
         char title[128];
         std::snprintf(title, sizeof(title), "Controlled %s Loss (%s | %s u_t)",
             errorFunctionName(snap.errorFunction),
             systemRegimeName(snap.regime),
             controlScheduleName(snap.scheduleType));
         SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
-        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, title);
+        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f + yOff, title);
 
-        if (snap.lossHistory.size() < 2) return;
+        if (snap.lossHistory.size() >= 2) {
+            constexpr float padL = 42.0f, padR = 14.0f, padT = 24.0f, padB = 18.0f;
+            float pw = (std::max)(10.0f, panel.w - padL - padR);
+            float ph = (std::max)(10.0f, contentH - padT - padB);
 
-        constexpr float padL = 42.0f, padR = 14.0f, padT = 24.0f, padB = 18.0f;
-        float pw = std::max(10.0f, panel.w - padL - padR);
-        float ph = std::max(10.0f, panel.h - padT - padB);
+            double maxLoss = 0.05;
+            for (double v : snap.lossHistory) {
+                if (std::isfinite(v)) {
+                    maxLoss = (std::max)(maxLoss, v);
+                }
+            }
 
-        double maxLoss = 0.05;
-        for (double v : snap.lossHistory) {
-            if (std::isfinite(v)) {
-                maxLoss = std::max(maxLoss, v);
+            SDL_SetRenderDrawColor(r, 56, 189, 248, 255);
+            for (std::size_t i = 1; i < snap.lossHistory.size(); ++i) {
+                float x0 = panel.x + padL + (static_cast<float>(i - 1) / (snap.lossHistory.size() - 1)) * pw;
+                float x1 = panel.x + padL + (static_cast<float>(i) / (snap.lossHistory.size() - 1)) * pw;
+                double v0 = std::isfinite(snap.lossHistory[i - 1]) ? snap.lossHistory[i - 1] : maxLoss;
+                double v1 = std::isfinite(snap.lossHistory[i]) ? snap.lossHistory[i] : maxLoss;
+                double n0 = std::clamp(v0 / maxLoss, 0.0, 1.0);
+                double n1 = std::clamp(v1 / maxLoss, 0.0, 1.0);
+                float y0 = panel.y + padT + ph - static_cast<float>(n0) * ph + yOff;
+                float y1 = panel.y + padT + ph - static_cast<float>(n1) * ph + yOff;
+                SDL_RenderLine(r, x0, y0, x1, y1);
             }
         }
 
-        SDL_SetRenderDrawColor(r, 56, 189, 248, 255);
-        for (std::size_t i = 1; i < snap.lossHistory.size(); ++i) {
-            float x0 = panel.x + padL + (static_cast<float>(i - 1) / (snap.lossHistory.size() - 1)) * pw;
-            float x1 = panel.x + padL + (static_cast<float>(i) / (snap.lossHistory.size() - 1)) * pw;
-            double v0 = std::isfinite(snap.lossHistory[i - 1]) ? snap.lossHistory[i - 1] : maxLoss;
-            double v1 = std::isfinite(snap.lossHistory[i]) ? snap.lossHistory[i] : maxLoss;
-            double n0 = std::clamp(v0 / maxLoss, 0.0, 1.0);
-            double n1 = std::clamp(v1 / maxLoss, 0.0, 1.0);
-            float y0 = panel.y + padT + ph - static_cast<float>(n0) * ph;
-            float y1 = panel.y + padT + ph - static_cast<float>(n1) * ph;
-            SDL_RenderLine(r, x0, y0, x1, y1);
+        gfx::drawVerticalScrollbar(r, panel, verticalScroll_, maxVerticalScroll_);
+        SDL_SetRenderClipRect(r, nullptr);
+    }
+
+    void TrajectoryPlotPanel::scrollBy(int deltaSteps, std::size_t totalSteps) {
+        std::size_t windowLen = (std::min)(kDefaultVisibleSteps, totalSteps);
+        if (totalSteps <= windowLen) {
+            scrollOffset_ = 0;
+            return;
+        }
+        std::size_t maxOffset = totalSteps - windowLen;
+        if (deltaSteps < 0) {
+            std::size_t dec = static_cast<std::size_t>(-deltaSteps);
+            scrollOffset_ = (scrollOffset_ > dec) ? (scrollOffset_ - dec) : 0;
+        }
+        else if (deltaSteps > 0) {
+            scrollOffset_ = (std::min)(maxOffset, scrollOffset_ + static_cast<std::size_t>(deltaSteps));
         }
     }
 
+    void TrajectoryPlotPanel::scrollVerticalBy(float deltaPixels) {
+        verticalScroll_ = std::clamp(verticalScroll_ + deltaPixels, 0.0f, maxVerticalScroll_);
+    }
+
+    void TrajectoryPlotPanel::resetScroll() {
+        scrollOffset_ = 0;
+        verticalScroll_ = 0.0f;
+        draggingScrollbar_ = false;
+    }
+
+    SDL_FRect TrajectoryPlotPanel::scrollbarTrackRect(const SDL_FRect& panel) const {
+        constexpr float padL = 52.0f;
+        constexpr float padR = 14.0f;
+        return {
+            panel.x + padL,
+            panel.y + panel.h - 11.0f,
+            (std::max)(10.0f, panel.w - padL - padR),
+            7.0f
+        };
+    }
+
+    SDL_FRect TrajectoryPlotPanel::scrollbarThumbRect(const SDL_FRect& panel, std::size_t totalSteps) const {
+        SDL_FRect track = scrollbarTrackRect(panel);
+        const std::size_t windowLen = (std::min)(kDefaultVisibleSteps, totalSteps);
+        if (totalSteps <= windowLen || track.w <= 0.0f) {
+            return track;
+        }
+
+        const std::size_t maxOffset = totalSteps - windowLen;
+        float ratio = static_cast<float>(windowLen) / static_cast<float>(totalSteps);
+        float thumbW = (std::max)(24.0f, track.w * ratio);
+        thumbW = (std::min)(thumbW, track.w);
+
+        float travel = (std::max)(0.0f, track.w - thumbW);
+        float posFrac = (maxOffset > 0)
+            ? (static_cast<float>(std::min(scrollOffset_, maxOffset)) / static_cast<float>(maxOffset))
+            : 0.0f;
+
+        return {
+            track.x + posFrac * travel,
+            track.y,
+            thumbW,
+            track.h
+        };
+    }
+
+    bool TrajectoryPlotPanel::beginScrollbarDrag(float mx, float my, const SDL_FRect& panel, std::size_t totalSteps) {
+        const std::size_t windowLen = (std::min)(kDefaultVisibleSteps, totalSteps);
+        if (totalSteps <= windowLen) return false;
+
+        SDL_FRect track = scrollbarTrackRect(panel);
+        SDL_FRect hitTrack{ track.x - 4.0f, track.y - 4.0f, track.w + 8.0f, track.h + 8.0f };
+        if (!gfx::containsPoint(hitTrack, mx, my)) {
+            return false;
+        }
+
+        SDL_FRect thumb = scrollbarThumbRect(panel, totalSteps);
+        if (mx >= thumb.x && mx <= thumb.x + thumb.w) {
+            draggingScrollbar_ = true;
+            dragGrabOffsetX_ = mx - thumb.x;
+        }
+        else {
+            float targetLeft = std::clamp(mx - thumb.w * 0.5f, track.x, track.x + track.w - thumb.w);
+            float travel = (std::max)(1.0f, track.w - thumb.w);
+            float frac = std::clamp((targetLeft - track.x) / travel, 0.0f, 1.0f);
+            std::size_t maxOffset = totalSteps - windowLen;
+            scrollOffset_ = static_cast<std::size_t>(std::llround(frac * static_cast<float>(maxOffset)));
+            draggingScrollbar_ = true;
+            dragGrabOffsetX_ = thumb.w * 0.5f;
+        }
+        return true;
+    }
+
+    void TrajectoryPlotPanel::updateScrollbarDrag(float mx, const SDL_FRect& panel, std::size_t totalSteps) {
+        if (!draggingScrollbar_) return;
+        const std::size_t windowLen = (std::min)(kDefaultVisibleSteps, totalSteps);
+        if (totalSteps <= windowLen) {
+            scrollOffset_ = 0;
+            return;
+        }
+
+        SDL_FRect track = scrollbarTrackRect(panel);
+        SDL_FRect thumb = scrollbarThumbRect(panel, totalSteps);
+        float travel = (std::max)(1.0f, track.w - thumb.w);
+        float desiredLeft = std::clamp(mx - dragGrabOffsetX_, track.x, track.x + track.w - thumb.w);
+        float frac = std::clamp((desiredLeft - track.x) / travel, 0.0f, 1.0f);
+        std::size_t maxOffset = totalSteps - windowLen;
+        scrollOffset_ = static_cast<std::size_t>(std::llround(frac * static_cast<float>(maxOffset)));
+    }
+
+    void TrajectoryPlotPanel::endScrollbarDrag() {
+        draggingScrollbar_ = false;
+    }
     void TrajectoryPlotPanel::render(
         SDL_Renderer* r,
         const SDL_FRect& panel,
@@ -876,11 +1101,41 @@ namespace solid_xor_gui {
         const PointerState& pointer
     ) {
         gfx::drawPanelBox(r, panel);
-        auto rollout = state.rolloutFromLiveState(state.rolloutSteps());
+        SimulationSnapshot snap = state.snapshot();
+        const auto& rollout = snap.liveRollout;
         if (rollout.size() < 2) return;
 
+        const std::size_t totalSteps = rollout.size();
+        const std::size_t windowLen = (std::min)(kDefaultVisibleSteps, totalSteps);
+        const std::size_t maxOffset = (totalSteps > windowLen) ? (totalSteps - windowLen) : 0;
+        if (scrollOffset_ > maxOffset) {
+            scrollOffset_ = maxOffset;
+        }
+
+        const std::size_t startIdx = scrollOffset_;
+        const std::size_t endIdx = startIdx + windowLen - 1;
+        const std::size_t spanSteps = endIdx - startIdx;
+
+        // Three stacked subplots: control (u0, u1), predicted state (x0..x3), true state (true x0..x3).
+        constexpr float kMinContentH = 290.0f;
+        float contentH = (std::max)(panel.h, kMinContentH);
+        maxVerticalScroll_ = (std::max)(0.0f, contentH - panel.h);
+        verticalScroll_ = std::clamp(verticalScroll_, 0.0f, maxVerticalScroll_);
+        float yOff = -verticalScroll_;
+
+        SDL_Rect clip = toSdlRect(panel);
+        SDL_SetRenderClipRect(r, &clip);
+
+        char hdrBuf[96];
+        if (maxOffset > 0) {
+            std::snprintf(hdrBuf, sizeof(hdrBuf), "Signals [t=%zu..%zu/%zu] (drag/wheel):",
+                startIdx, endIdx, totalSteps - 1);
+        }
+        else {
+            std::snprintf(hdrBuf, sizeof(hdrBuf), "Signals (u, pred x, true x):");
+        }
         SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
-        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, "Signals:");
+        SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f + yOff, hdrBuf);
 
         struct ChannelStyle {
             const char* label;
@@ -897,50 +1152,56 @@ namespace solid_xor_gui {
             { "x3", 251, 146, 60 }
         };
 
-        float legX = panel.x + 80.0f;
+        float legX = panel.x + 216.0f;
         auto drawLegendGroup = [&](const ChannelStyle* items, std::size_t count) {
             for (std::size_t i = 0; i < count; ++i) {
-                if (legX + 46.0f > panel.x + panel.w - 8.0f) break;
-                SDL_FRect sw{ legX, panel.y + 10.0f, 9.0f, 6.0f };
+                if (legX + 42.0f > panel.x + panel.w - 8.0f) break;
+                SDL_FRect sw{ legX, panel.y + 10.0f + yOff, 9.0f, 6.0f };
                 SDL_SetRenderDrawColor(r, items[i].cr, items[i].cg, items[i].cb, 255);
                 SDL_RenderFillRect(r, &sw);
                 SDL_SetRenderDrawColor(r, 210, 220, 240, 255);
-                SDL_RenderDebugText(r, legX + 12.0f, panel.y + 8.0f, items[i].label);
-                legX += 46.0f;
+                SDL_RenderDebugText(r, legX + 12.0f, panel.y + 8.0f + yOff, items[i].label);
+                legX += 42.0f;
             }
             };
         drawLegendGroup(kUStyles, 2);
-        legX += 8.0f;
+        legX += 6.0f;
         drawLegendGroup(kXStyles, 4);
 
         constexpr float padL = 52.0f;
         constexpr float padR = 14.0f;
-        constexpr float midGap = 18.0f;
+        constexpr float gap1 = 16.0f;
+        constexpr float gap2 = 20.0f;
         constexpr float topPad = 26.0f;
-        constexpr float botPad = 20.0f;
+        constexpr float botPad = 32.0f;
 
-        float pw = std::max(10.0f, panel.w - padL - padR);
-        float totalPlotH = std::max(44.0f, panel.h - topPad - botPad - midGap);
-        float uPlotH = totalPlotH * 0.36f;
-        float xPlotH = totalPlotH - uPlotH;
+        float pw = (std::max)(10.0f, panel.w - padL - padR);
+        float totalPlotH = (std::max)(66.0f, contentH - topPad - botPad - gap1 - gap2);
+        float uPlotH = totalPlotH * 0.24f;
+        float xPlotH = totalPlotH * 0.38f;
+        float truePlotH = totalPlotH - uPlotH - xPlotH;
 
-        SDL_FRect uBox{ panel.x + padL, panel.y + topPad, pw, uPlotH };
-        SDL_FRect xBox{ panel.x + padL, uBox.y + uBox.h + midGap, pw, xPlotH };
+        SDL_FRect uBox{ panel.x + padL, panel.y + topPad + yOff, pw, uPlotH };
+        SDL_FRect xBox{ panel.x + padL, uBox.y + uBox.h + gap1, pw, xPlotH };
+        SDL_FRect trueBox{ panel.x + padL, xBox.y + xBox.h + gap2, pw, truePlotH };
 
         double maxAbsU = 1.0;
-        for (const auto& item : rollout) {
-            for (std::size_t k = 0; k < 2 && k < item.control.size(); ++k) {
-                if (std::isfinite(item.control[k])) {
-                    maxAbsU = std::max(maxAbsU, std::fabs(item.control[k]));
+        for (std::size_t i = startIdx; i <= endIdx; ++i) {
+            for (std::size_t k = 0; k < 2 && k < rollout[i].control.size(); ++k) {
+                if (std::isfinite(rollout[i].control[k])) {
+                    maxAbsU = (std::max)(maxAbsU, std::fabs(rollout[i].control[k]));
                 }
             }
         }
 
         double maxAbsX = 1.0;
-        for (const auto& item : rollout) {
-            for (std::size_t d = 0; d < 4 && d < item.state.size(); ++d) {
-                if (std::isfinite(item.state[d])) {
-                    maxAbsX = std::max(maxAbsX, std::min(15.0, std::fabs(item.state[d])));
+        for (std::size_t i = startIdx; i <= endIdx; ++i) {
+            for (std::size_t d = 0; d < 4; ++d) {
+                if (d < rollout[i].state.size() && std::isfinite(rollout[i].state[d])) {
+                    maxAbsX = (std::max)(maxAbsX, (std::min)(15.0, std::fabs(rollout[i].state[d])));
+                }
+                if (d < rollout[i].trueState.size() && std::isfinite(rollout[i].trueState[d])) {
+                    maxAbsX = (std::max)(maxAbsX, (std::min)(15.0, std::fabs(rollout[i].trueState[d])));
                 }
             }
         }
@@ -948,10 +1209,12 @@ namespace solid_xor_gui {
         SDL_SetRenderDrawColor(r, 32, 44, 76, 255);
         SDL_RenderRect(r, &uBox);
         SDL_RenderRect(r, &xBox);
+        SDL_RenderRect(r, &trueBox);
 
         SDL_SetRenderDrawColor(r, 56, 74, 120, 255);
         SDL_RenderLine(r, uBox.x, uBox.y + uBox.h * 0.5f, uBox.x + uBox.w, uBox.y + uBox.h * 0.5f);
         SDL_RenderLine(r, xBox.x, xBox.y + xBox.h * 0.5f, xBox.x + xBox.w, xBox.y + xBox.h * 0.5f);
+        SDL_RenderLine(r, trueBox.x, trueBox.y + trueBox.h * 0.5f, trueBox.x + trueBox.w, trueBox.y + trueBox.h * 0.5f);
 
         char uTopBuf[16], uBotBuf[16], xTopBuf[16], xBotBuf[16];
         std::snprintf(uTopBuf, sizeof(uTopBuf), "+%.1f", maxAbsU);
@@ -968,27 +1231,32 @@ namespace solid_xor_gui {
         SDL_RenderDebugText(r, panel.x + 14.0f, xBox.y + xBox.h * 0.5f - 4.0f, "0");
         SDL_RenderDebugText(r, panel.x + 8.0f, xBox.y + xBox.h - 9.0f, xBotBuf);
 
-        const std::size_t nSteps = rollout.size();
-        const std::size_t midIdx = nSteps / 2;
-        const std::size_t lastIdx = nSteps - 1;
+        SDL_RenderDebugText(r, panel.x + 8.0f, trueBox.y + 1.0f, xTopBuf);
+        SDL_RenderDebugText(r, panel.x + 14.0f, trueBox.y + trueBox.h * 0.5f - 4.0f, "0");
+        SDL_RenderDebugText(r, panel.x + 8.0f, trueBox.y + trueBox.h - 9.0f, xBotBuf);
+        SDL_RenderDebugText(r, trueBox.x + 4.0f, trueBox.y + 2.0f, "true x0..x3");
+
+        const std::size_t midIdx = startIdx + (spanSteps / 2);
 
         auto drawTimeTick = [&](std::size_t idx, float alignOffset) {
-            float tx = xBox.x + (static_cast<float>(idx) / static_cast<float>(lastIdx)) * xBox.w;
+            float frac = static_cast<float>(idx - startIdx) / static_cast<float>(spanSteps);
+            float tx = trueBox.x + frac * trueBox.w;
             SDL_SetRenderDrawColor(r, 90, 112, 160, 255);
-            SDL_RenderLine(r, tx, xBox.y + xBox.h, tx, xBox.y + xBox.h + 4.0f);
+            SDL_RenderLine(r, tx, trueBox.y + trueBox.h, tx, trueBox.y + trueBox.h + 4.0f);
 
             char tBuf[20];
             std::snprintf(tBuf, sizeof(tBuf), "t=%zu", idx);
             SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
-            SDL_RenderDebugText(r, tx + alignOffset, xBox.y + xBox.h + 6.0f, tBuf);
+            SDL_RenderDebugText(r, tx + alignOffset, trueBox.y + trueBox.h + 6.0f, tBuf);
             };
 
-        drawTimeTick(0, 0.0f);
+        drawTimeTick(startIdx, 0.0f);
         drawTimeTick(midIdx, -10.0f);
-        drawTimeTick(lastIdx, -24.0f);
+        drawTimeTick(endIdx, -24.0f);
 
         auto stepX = [&](std::size_t idx) -> float {
-            return uBox.x + (static_cast<float>(idx) / static_cast<float>(lastIdx)) * uBox.w;
+            float frac = static_cast<float>(idx - startIdx) / static_cast<float>(spanSteps);
+            return uBox.x + frac * uBox.w;
             };
 
         auto mapY = [](double val, double maxAbs, const SDL_FRect& box) -> float {
@@ -997,7 +1265,7 @@ namespace solid_xor_gui {
             return box.y + box.h * 0.5f - static_cast<float>(norm) * (box.h * 0.44f);
             };
 
-        for (std::size_t i = 1; i < nSteps; ++i) {
+        for (std::size_t i = startIdx + 1; i <= endIdx; ++i) {
             float x0 = stepX(i - 1);
             float x1 = stepX(i);
 
@@ -1017,15 +1285,23 @@ namespace solid_xor_gui {
                     SDL_SetRenderDrawColor(r, kXStyles[d].cr, kXStyles[d].cg, kXStyles[d].cb, 255);
                     SDL_RenderLine(r, x0, mapY(xPrev, maxAbsX, xBox), x1, mapY(xCurr, maxAbsX, xBox));
                 }
+
+                double tPrev = (d < rollout[i - 1].trueState.size()) ? rollout[i - 1].trueState[d] : 0.0;
+                double tCurr = (d < rollout[i].trueState.size()) ? rollout[i].trueState[d] : 0.0;
+                if (std::isfinite(tPrev) && std::isfinite(tCurr)) {
+                    SDL_SetRenderDrawColor(r, kXStyles[d].cr, kXStyles[d].cg, kXStyles[d].cb, 255);
+                    SDL_RenderLine(r, x0, mapY(tPrev, maxAbsX, trueBox), x1, mapY(tCurr, maxAbsX, trueBox));
+                }
             }
         }
 
         bool withinX = (pointer.x >= uBox.x - 4.0f) && (pointer.x <= uBox.x + uBox.w + 4.0f);
-        bool withinY = (pointer.y >= uBox.y - 4.0f) && (pointer.y <= xBox.y + xBox.h + 4.0f);
-        if (withinX && withinY && uBox.w > 0.0f) {
+        bool withinY = (pointer.y >= uBox.y - 4.0f) && (pointer.y <= trueBox.y + trueBox.h + 4.0f) &&
+            gfx::containsPoint(panel, pointer.x, pointer.y);
+        if (!draggingScrollbar_ && withinX && withinY && uBox.w > 0.0f) {
             float rel = std::clamp((pointer.x - uBox.x) / uBox.w, 0.0f, 1.0f);
-            std::size_t hoverIdx = static_cast<std::size_t>(std::llround(rel * static_cast<float>(lastIdx)));
-            hoverIdx = std::min(hoverIdx, lastIdx);
+            std::size_t relStep = static_cast<std::size_t>(std::llround(rel * static_cast<float>(spanSteps)));
+            std::size_t hoverIdx = std::clamp(startIdx + relStep, startIdx, endIdx);
 
             const auto& sample = rollout[hoverIdx];
             float cx = stepX(hoverIdx);
@@ -1033,6 +1309,7 @@ namespace solid_xor_gui {
             SDL_SetRenderDrawColor(r, 186, 230, 253, 130);
             SDL_RenderLine(r, cx, uBox.y, cx, uBox.y + uBox.h);
             SDL_RenderLine(r, cx, xBox.y, cx, xBox.y + xBox.h);
+            SDL_RenderLine(r, cx, trueBox.y, cx, trueBox.y + trueBox.h);
 
             auto getVal = [](const std::vector<double>& vec, std::size_t idx) -> double {
                 return (idx < vec.size() && std::isfinite(vec[idx])) ? vec[idx] : 0.0;
@@ -1042,8 +1319,8 @@ namespace solid_xor_gui {
             double u1 = getVal(sample.control, 1);
             double x0 = getVal(sample.state, 0);
             double x1 = getVal(sample.state, 1);
-            double x2 = getVal(sample.state, 2);
-            double x3 = getVal(sample.state, 3);
+            double tx0 = getVal(sample.trueState, 0);
+            double tx1 = getVal(sample.trueState, 1);
 
             for (std::size_t k = 0; k < 2; ++k) {
                 gfx::drawFilledCircle(r, cx, mapY(getVal(sample.control, k), maxAbsU, uBox),
@@ -1052,12 +1329,14 @@ namespace solid_xor_gui {
             for (std::size_t d = 0; d < 4; ++d) {
                 gfx::drawFilledCircle(r, cx, mapY(getVal(sample.state, d), maxAbsX, xBox),
                     3.5f, kXStyles[d].cr, kXStyles[d].cg, kXStyles[d].cb, 255);
+                gfx::drawFilledCircle(r, cx, mapY(getVal(sample.trueState, d), maxAbsX, trueBox),
+                    3.5f, kXStyles[d].cr, kXStyles[d].cg, kXStyles[d].cb, 255);
             }
 
-            constexpr float tipW = 244.0f;
+            constexpr float tipW = 264.0f;
             constexpr float tipH = 74.0f;
             float tipX = std::clamp(pointer.x + 12.0f, panel.x + 6.0f, panel.x + panel.w - tipW - 6.0f);
-            float tipY = std::clamp(pointer.y - tipH - 8.0f, panel.y + 24.0f, panel.y + panel.h - tipH - 6.0f);
+            float tipY = std::clamp(pointer.y - tipH - 8.0f, panel.y + 24.0f, panel.y + panel.h - tipH - 16.0f);
             SDL_FRect tip{ tipX, tipY, tipW, tipH };
 
             SDL_SetRenderDrawColor(r, 9, 14, 28, 245);
@@ -1065,11 +1344,11 @@ namespace solid_xor_gui {
             SDL_SetRenderDrawColor(r, 56, 189, 248, 255);
             SDL_RenderRect(r, &tip);
 
-            char l1[80], l2[80], l3[80], l4[80];
+            char l1[88], l2[88], l3[88], l4[88];
             std::snprintf(l1, sizeof(l1), "t=%zu | err=%.4f", sample.step, sample.error);
             std::snprintf(l2, sizeof(l2), "u0:%+.2f  u1:%+.2f", u0, u1);
-            std::snprintf(l3, sizeof(l3), "x0:%+.2f  x1:%+.2f", x0, x1);
-            std::snprintf(l4, sizeof(l4), "x2:%+.2f  x3:%+.2f", x2, x3);
+            std::snprintf(l3, sizeof(l3), "pred x0,x1:%+.2f,%+.2f", x0, x1);
+            std::snprintf(l4, sizeof(l4), "true x0,x1:%+.2f,%+.2f", tx0, tx1);
 
             SDL_SetRenderDrawColor(r, 230, 236, 248, 255);
             SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 6.0f, l1);
@@ -1077,13 +1356,40 @@ namespace solid_xor_gui {
             SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 22.0f, l2);
             SDL_SetRenderDrawColor(r, 110, 231, 183, 255);
             SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 38.0f, l3);
-            SDL_SetRenderDrawColor(r, 216, 180, 254, 255);
+            SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
             SDL_RenderDebugText(r, tip.x + 8.0f, tip.y + 54.0f, l4);
         }
+
+        SDL_SetRenderClipRect(r, nullptr);
+
+        if (maxOffset > 0) {
+            SDL_FRect track = scrollbarTrackRect(panel);
+            SDL_FRect thumb = scrollbarThumbRect(panel, totalSteps);
+            bool thumbHover = gfx::containsPoint(thumb, pointer.x, pointer.y);
+
+            SDL_SetRenderDrawColor(r, 20, 30, 56, 255);
+            SDL_RenderFillRect(r, &track);
+            SDL_SetRenderDrawColor(r, 56, 74, 120, 255);
+            SDL_RenderRect(r, &track);
+
+            if (draggingScrollbar_ || thumbHover) {
+                SDL_SetRenderDrawColor(r, 125, 211, 252, 255);
+            }
+            else {
+                SDL_SetRenderDrawColor(r, 56, 189, 248, 235);
+            }
+            SDL_RenderFillRect(r, &thumb);
+        }
+
+        gfx::drawVerticalScrollbar(r, panel, verticalScroll_, maxVerticalScroll_);
     }
 
     const std::vector<std::pair<SDL_FRect, std::vector<double>>>& TrajectoryPanel::clickableSamples() const {
         return sampleHitboxes_;
+    }
+
+    void TrajectoryPanel::scrollVerticalBy(float deltaPixels) {
+        verticalScroll_ = std::clamp(verticalScroll_ + deltaPixels, 0.0f, maxVerticalScroll_);
     }
 
     void TrajectoryPanel::render(
@@ -1095,17 +1401,29 @@ namespace solid_xor_gui {
         gfx::drawPanelBox(r, panel);
         sampleHitboxes_.clear();
 
-        auto rollout = state.rolloutFromLiveState(state.rolloutSteps());
+        SimulationSnapshot snap = state.snapshot();
+        const auto& rollout = snap.liveRollout;
         if (rollout.empty()) return;
+
+        // Tuned for the wider, shorter bottom-center slot in the swapped layout.
+        constexpr float topOffset = 35.0f;
+        float availH = (std::max)(28.0f, panel.h - topOffset - 8.0f);
+        float naturalRowH = availH / static_cast<float>(rollout.size());
+        bool twoLineRow = (naturalRowH >= 28.0f);
+        float minRowStep = twoLineRow ? 28.0f : 17.0f;
+        float rowStep = (std::max)(naturalRowH, minRowStep);
+        float contentH = topOffset + static_cast<float>(rollout.size()) * rowStep + 8.0f;
+
+        maxVerticalScroll_ = (std::max)(0.0f, contentH - panel.h);
+        verticalScroll_ = std::clamp(verticalScroll_, 0.0f, maxVerticalScroll_);
+        float yOff = -verticalScroll_;
+
+        SDL_Rect clip = toSdlRect(panel);
+        SDL_SetRenderClipRect(r, &clip);
 
         SDL_SetRenderDrawColor(r, 147, 164, 199, 255);
         SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 8.0f, "Rollout (Click row to load x_t)");
         SDL_RenderDebugText(r, panel.x + 12.0f, panel.y + 21.0f, "t   u0,u1         x0,x1,x2,x3             err");
-
-        constexpr float topOffset = 35.0f;
-        float availH = std::max(24.0f, panel.h - topOffset - 8.0f);
-        float rowH = availH / static_cast<float>(rollout.size());
-        bool twoLineRow = (rowH >= 24.0f);
 
         auto at = [](const std::vector<double>& v, std::size_t idx) -> double {
             return (idx < v.size() && std::isfinite(v[idx])) ? v[idx] : 0.0;
@@ -1114,10 +1432,11 @@ namespace solid_xor_gui {
         for (const auto& item : rollout) {
             SDL_FRect rr{
                 panel.x + 8.0f,
-                panel.y + topOffset + static_cast<float>(item.step) * rowH,
-                panel.w - 16.0f,
-                std::max(8.0f, rowH - 2.0f)
+                panel.y + topOffset + static_cast<float>(item.step) * rowStep + yOff,
+                panel.w - 18.0f,
+                (std::max)(11.0f, rowStep - 2.0f)
             };
+            if (!rectsIntersect(rr, panel)) continue;
             sampleHitboxes_.emplace_back(rr, item.state);
 
             if (item.step % 2 == 1) {
@@ -1143,9 +1462,9 @@ namespace solid_xor_gui {
                 std::snprintf(lineB, sizeof(lineB), "    x:[%+.2f,%+.2f,%+.2f,%+.2f]",
                     x0, x1, x2, x3);
 
-                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + 3.0f, lineA);
+                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + 4.0f, lineA);
                 SDL_SetRenderDrawColor(r, 180, 198, 228, 255);
-                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + 14.0f, lineB);
+                SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + 16.0f, lineB);
             }
             else {
                 char compact[160];
@@ -1154,6 +1473,9 @@ namespace solid_xor_gui {
                 SDL_RenderDebugText(r, rr.x + 4.0f, rr.y + (rr.h - 8.0f) * 0.5f, compact);
             }
         }
+
+        gfx::drawVerticalScrollbar(r, panel, verticalScroll_, maxVerticalScroll_);
+        SDL_SetRenderClipRect(r, nullptr);
     }
 
     bool ErrorFunctionDropdown::isOpen() const { return open_; }
@@ -1324,19 +1646,19 @@ namespace solid_xor_gui {
             return true;
         }
         if (gfx::containsPoint(ampMinusRect(menu), mx, my)) {
-            draftParams_.sineAmp = std::max(kMinAmp, std::round((draftParams_.sineAmp - kAmpStep) * 100.0) / 100.0);
+            draftParams_.sineAmp = (std::max)(kMinAmp, std::round((draftParams_.sineAmp - kAmpStep) * 100.0) / 100.0);
             return true;
         }
         if (gfx::containsPoint(ampPlusRect(menu), mx, my)) {
-            draftParams_.sineAmp = std::min(kMaxAmp, std::round((draftParams_.sineAmp + kAmpStep) * 100.0) / 100.0);
+            draftParams_.sineAmp = (std::min)(kMaxAmp, std::round((draftParams_.sineAmp + kAmpStep) * 100.0) / 100.0);
             return true;
         }
         if (gfx::containsPoint(freqMinusRect(menu), mx, my)) {
-            draftParams_.sineFreq = std::max(kMinFreq, std::round((draftParams_.sineFreq - kFreqStep) * 100.0) / 100.0);
+            draftParams_.sineFreq = (std::max)(kMinFreq, std::round((draftParams_.sineFreq - kFreqStep) * 100.0) / 100.0);
             return true;
         }
         if (gfx::containsPoint(freqPlusRect(menu), mx, my)) {
-            draftParams_.sineFreq = std::min(kMaxFreq, std::round((draftParams_.sineFreq + kFreqStep) * 100.0) / 100.0);
+            draftParams_.sineFreq = (std::min)(kMaxFreq, std::round((draftParams_.sineFreq + kFreqStep) * 100.0) / 100.0);
             return true;
         }
         if (gfx::containsPoint(stepMinusRect(menu), mx, my)) {
@@ -1384,7 +1706,7 @@ namespace solid_xor_gui {
         if (draftActivations_.size() == needed) return;
 
         std::vector<ActivationType> updated(needed, ActivationType::Linear);
-        for (std::size_t i = 0; i < std::min(needed, draftActivations_.size()); ++i) {
+        for (std::size_t i = 0; i < (std::min)(needed, draftActivations_.size()); ++i) {
             updated[i] = draftActivations_[i];
         }
         draftActivations_ = std::move(updated);
@@ -1515,11 +1837,11 @@ namespace solid_xor_gui {
             return true;
         }
         if (gfx::containsPoint(lrMinusRect(menu), mx, my)) {
-            draftLearningRate_ = std::max(kMinLr, std::round((draftLearningRate_ - kLrStep) * 1000.0) / 1000.0);
+            draftLearningRate_ = (std::max)(kMinLr, std::round((draftLearningRate_ - kLrStep) * 1000.0) / 1000.0);
             return true;
         }
         if (gfx::containsPoint(lrPlusRect(menu), mx, my)) {
-            draftLearningRate_ = std::min(kMaxLr, std::round((draftLearningRate_ + kLrStep) * 1000.0) / 1000.0);
+            draftLearningRate_ = (std::min)(kMaxLr, std::round((draftLearningRate_ + kLrStep) * 1000.0) / 1000.0);
             return true;
         }
         if (gfx::containsPoint(layerMinusRect(menu), mx, my)) {
@@ -1601,15 +1923,16 @@ namespace solid_xor_gui {
         l.rolloutAdjustButtons[0] = { l.rightX + 376.0f, 74.0f, 20.0f, 20.0f };
         l.rolloutAdjustButtons[1] = { l.rightX + 400.0f, 74.0f, 20.0f, 20.0f };
 
-        float leftW = std::max(300.0f, l.rightX - 32.0f);
-        float netH = std::max(200.0f, static_cast<float>(winH) * 0.45f);
-        float botH = std::max(120.0f, static_cast<float>(winH) - (88.0f + netH + 26.0f));
-        float halfLeftW = std::max(150.0f, (leftW - 12.0f) * 0.5f);
+        float leftW = (std::max)(300.0f, l.rightX - 32.0f);
+        float netH = (std::max)(200.0f, static_cast<float>(winH) * 0.45f);
+        float botH = (std::max)(120.0f, static_cast<float>(winH) - (88.0f + netH + 26.0f));
+        float halfLeftW = (std::max)(150.0f, (leftW - 12.0f) * 0.5f);
 
         l.netPanel = { 16.0f, 88.0f, leftW, netH };
         l.lossPanel = { 16.0f, l.netPanel.y + l.netPanel.h + 12.0f, halfLeftW, botH };
-        l.trajPlotPanel = { 16.0f + halfLeftW + 12.0f, l.netPanel.y + l.netPanel.h + 12.0f, halfLeftW, botH };
-        l.trajPanel = { l.rightX, 126.0f, rightW, std::max(260.0f, static_cast<float>(winH) - 142.0f) };
+        l.trajPanel = { 16.0f + halfLeftW + 12.0f, l.netPanel.y + l.netPanel.h + 12.0f, halfLeftW, botH };
+        l.trajPlotPanel = { l.rightX, 126.0f, rightW, (std::max)(140.0f, static_cast<float>(winH) - 142.0f) };
+
         l.topologyMenu = { 24.0f, 52.0f, 430.0f, 404.0f };
         l.scheduleMenu = { 466.0f, 52.0f, 340.0f, 224.0f };
         return l;
@@ -1619,7 +1942,10 @@ namespace solid_xor_gui {
         bool& running,
         PointerState& pointer,
         const UiLayout& layout,
-        const TrajectoryPanel& trajPanel,
+        NetworkGraphPanel& graphPanel,
+        LossChartPanel& lossPanel,
+        TrajectoryPlotPanel& trajPlotPanel,
+        TrajectoryPanel& trajPanel,
         TopologyMenuPanel& topologyMenu,
         ScheduleMenuPanel& scheduleMenu,
         ErrorFunctionDropdown& errorDropdown,
@@ -1637,13 +1963,68 @@ namespace solid_xor_gui {
             else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                 pointer.x = ev.motion.x;
                 pointer.y = ev.motion.y;
+                if (trajPlotPanel.isDraggingScrollbar()) {
+                    trajPlotPanel.updateScrollbarDrag(pointer.x, layout.trajPlotPanel, provider.rolloutSteps());
+                }
             }
             else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                pointer.x = ev.button.x;
+                pointer.y = ev.button.y;
+                pointer.leftDown = true;
+                pointer.leftPressedThisFrame = true;
+
+                if (trajPlotPanel.beginScrollbarDrag(
+                    ev.button.x, ev.button.y, layout.trajPlotPanel, provider.rolloutSteps())) {
+                    continue;
+                }
+
                 handleLeftClick(
                     ev.button.x, ev.button.y, layout, trajPanel,
                     topologyMenu, scheduleMenu, errorDropdown, provider,
                     trainingControl, topologyControl, errorControl, scheduleControl
                 );
+            }
+            else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT) {
+                pointer.x = ev.button.x;
+                pointer.y = ev.button.y;
+                pointer.leftDown = false;
+                pointer.leftReleasedThisFrame = true;
+                trajPlotPanel.endScrollbarDrag();
+            }
+            else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+                float px = pointer.x;
+                float py = pointer.y;
+                if (gfx::containsPoint(layout.trajPlotPanel, px, py)) {
+                    const SDL_Keymod mods = SDL_GetModState();
+                    bool shiftHeld = (mods & SDL_KMOD_SHIFT) != 0;
+                    float horizInput = (std::fabs(ev.wheel.x) > std::fabs(ev.wheel.y))
+                        ? ev.wheel.x
+                        : (shiftHeld ? ev.wheel.y : 0.0f);
+                    if (std::fabs(horizInput) > 0.0f) {
+                        int stepDelta = static_cast<int>(std::round(-horizInput * 2.0f));
+                        if (stepDelta != 0) {
+                            trajPlotPanel.scrollBy(stepDelta, provider.rolloutSteps());
+                        }
+                    }
+                    if (!shiftHeld && std::fabs(ev.wheel.y) > 0.0f) {
+                        trajPlotPanel.scrollVerticalBy(-ev.wheel.y * 24.0f);
+                    }
+                }
+                else if (gfx::containsPoint(layout.trajPanel, px, py)) {
+                    if (std::fabs(ev.wheel.y) > 0.0f) {
+                        trajPanel.scrollVerticalBy(-ev.wheel.y * 28.0f);
+                    }
+                }
+                else if (gfx::containsPoint(layout.netPanel, px, py)) {
+                    if (std::fabs(ev.wheel.y) > 0.0f) {
+                        graphPanel.scrollVerticalBy(-ev.wheel.y * 24.0f);
+                    }
+                }
+                else if (gfx::containsPoint(layout.lossPanel, px, py)) {
+                    if (std::fabs(ev.wheel.y) > 0.0f) {
+                        lossPanel.scrollVerticalBy(-ev.wheel.y * 24.0f);
+                    }
+                }
             }
         }
     }

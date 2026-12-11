@@ -34,6 +34,11 @@ public:
 
     void updateBias(double delta, double learningRate);
 
+    void applyWeightGradients(
+        const std::vector<double>& weightGradients,
+        double learningRate
+    );
+
 private:
     std::vector<double> weights_;
     double bias_;

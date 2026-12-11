@@ -58,21 +58,24 @@ int main(int argc, char* argv[]) {
     PointerState pointer{};
 
     while (running) {
+        pointer.leftPressedThisFrame = false;
+        pointer.leftReleasedThisFrame = false;
+
         int winW = 1280, winH = 760;
         SDL_GetWindowSize(window, &winW, &winH);
         UiLayout layout = computeLayout(winW, winH);
 
         dispatcher.processEvents(
-            running, pointer, layout, trajPanel,
+            running, pointer, layout, graphPanel, lossPanel, trajPlotPanel, trajPanel,
             topologyMenu, scheduleMenu, errorDropdown, controller,
             controller, controller, controller, controller
         );
         controller.tick();
 
+        // Single snapshot per frame includes the cached closed-loop rollout.
         SimulationSnapshot snap = controller.snapshot();
-        auto rollout = controller.rolloutFromLiveState(snap.rolloutSteps);
         int closeSteps = 0;
-        for (const auto& step : rollout) {
+        for (const auto& step : snap.liveRollout) {
             if (step.error < 0.05) ++closeSteps;
         }
 
@@ -123,7 +126,7 @@ int main(int argc, char* argv[]) {
             snap.scheduleParams.sineAmp, snap.scheduleParams.sineFreq,
             snap.scheduleParams.impulseStartStep,
             snap.learningRate, errorFunctionName(snap.errorFunction), snap.currentLoss,
-            closeSteps, rollout.size());
+            closeSteps, snap.liveRollout.size());
         SDL_SetRenderDrawColor(renderer, 230, 236, 248, 255);
         SDL_RenderDebugText(renderer, 16.0f, 58.0f, statusBuf);
 
@@ -146,6 +149,7 @@ int main(int argc, char* argv[]) {
         errorDropdown.renderPopup(renderer, layout.errorDropdown, snap.errorFunction);
 
         SDL_RenderPresent(renderer);
+        SDL_Delay(16);
     }
 
     SDL_DestroyRenderer(renderer);

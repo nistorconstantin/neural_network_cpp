@@ -1,4 +1,5 @@
 #include "Neuron.h"
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -100,15 +101,32 @@ void Neuron::updateBias(double delta, double learningRate) {
     bias_ += learningRate * delta;
 }
 
+void Neuron::applyWeightGradients(
+    const std::vector<double>& weightGradients,
+    double learningRate)
+{
+    if (weightGradients.size() != weights_.size()) {
+        throw std::invalid_argument(
+            "Weight gradient count does not match neuron weight count"
+        );
+    }
+
+    for (std::size_t i = 0; i < weights_.size(); ++i) {
+        weights_[i] += learningRate * weightGradients[i];
+    }
+}
+
 double Neuron::sigmoid(double value) {
-    return 1.0 / (1.0 + std::exp(-value));
+    constexpr double kMaxExpArg = 500.0;
+    double clamped = std::clamp(value, -kMaxExpArg, kMaxExpArg);
+    return 1.0 / (1.0 + std::exp(-clamped));
 }
 
 double Neuron::applyActivation(double value) const
 {
     switch (activationType_) {
     case ActivationType::Sigmoid:
-        return 1.0 / (1.0 + std::exp(-value));
+        return sigmoid(value);
     case ActivationType::ReLU:
         return std::max(0.0, value);
     case ActivationType::Tanh:
